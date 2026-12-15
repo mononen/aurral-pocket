@@ -83,6 +83,7 @@ import {
   resendVolume,
   wireLevelling,
 } from "@/lib/player/levelling";
+import { prepareBlend, wireBlend } from "@/lib/player/blend";
 import {
   answerCastUrls,
   moveCast,
@@ -1423,6 +1424,7 @@ async function seekHere(positionSeconds: number): Promise<void> {
       : null;
   await TrackPlayer.seek(positionSeconds);
   persistQueue(positionSeconds);
+  void prepareBlend();
 }
 
 /**
@@ -2087,6 +2089,7 @@ function refreshQueueSnapshot(): void {
   persistQueue();
   updatePrefetchWindow();
   levelCurrentAndNext();
+  void prepareBlend();
   sendCastUrls();
 }
 
@@ -2096,6 +2099,7 @@ function notifyModesChanged(): void {
   persistQueue();
   updatePrefetchWindow();
   levelCurrentAndNext();
+  void prepareBlend();
 }
 
 /*
@@ -2577,10 +2581,20 @@ function wireEngineEvents(): void {
     if (offline) switchToLocalFiles();
     else topUpQueue();
     levelCurrentAndNext();
+    void prepareBlend();
   });
   onMeteredChange(refreshTranscoding);
-  onCachedFilesChange(followCachedFiles);
-  onSavedFilesChange(followCachedFiles);
+  const followFiles = (trackIds: string[]) => {
+    const shown = player.displayedTrack;
+    const after = shown && trackAfter(shown);
+    // Updating the next track in the engine disarms a Blend into it.
+    const nextChanged = after !== null && trackIds.includes(after.id);
+    void followCachedFiles(trackIds).then(() => {
+      if (nextChanged) void prepareBlend();
+    });
+  };
+  onCachedFilesChange(followFiles);
+  onSavedFilesChange(followFiles);
   setStreamAheadReader(playingStreamAhead);
   // Read early, so an offline start knows which tracks are on the phone.
   void audioCacheReady();
@@ -2599,6 +2613,7 @@ function wireEngineEvents(): void {
   readCast();
 
   wireLevelling();
+  wireBlend();
 
   callbackManager.subscribeToTrackChange(
     function handleTrackChange(engineTrack): void {

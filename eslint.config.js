@@ -6,7 +6,14 @@ module.exports = defineConfig([
   expoConfig,
   eslintPluginPrettierRecommended,
   {
-    ignores: ["dist/*", ".expo/**", "ios/**", "android/**", "node_modules/**"],
+    ignores: [
+      "lib/automix/**",
+      "dist/*",
+      ".expo/**",
+      "ios/**",
+      "android/**",
+      "node_modules/**",
+    ],
   },
   {
     files: ["app/**/*", "components/**/*", "hooks/**/*"],

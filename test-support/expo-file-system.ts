@@ -46,6 +46,8 @@ const files = new Map<string, number>();
 /** What a file written as text holds. Downloaded files keep only a size. */
 const texts = new Map<string, string>();
 const directories = new Set<string>();
+/** When each file last changed, in epoch ms. Files not listed read as 0. */
+const modified = new Map<string, number>();
 export const downloads: Download[] = [];
 
 function join(parts: unknown[]): string {
@@ -104,6 +106,21 @@ export class File {
   delete(): void {
     if (!files.delete(this.uri)) throw new Error("No such file");
     texts.delete(this.uri);
+    modified.delete(this.uri);
+  }
+  info() {
+    return {
+      exists: files.has(this.uri),
+      size: files.get(this.uri),
+      modificationTime: modified.get(this.uri) ?? 0,
+    };
+  }
+  move(destination: File): void {
+    const bytes = files.get(this.uri);
+    if (bytes === undefined) throw new Error("No such file");
+    files.delete(this.uri);
+    files.set(destination.uri, bytes);
+    this.uri = destination.uri;
   }
 
   static createDownloadTask(
@@ -254,8 +271,16 @@ export class Directory {
   get exists(): boolean {
     return directories.has(this.uri);
   }
-  create(): void {
+  create(options?: { intermediates?: boolean }): void {
     directories.add(this.uri);
+    if (!options?.intermediates) return;
+    for (
+      let parent = parentOf(this.uri);
+      parent.includes("://") && !parent.endsWith("://");
+      parent = parentOf(parent)
+    ) {
+      directories.add(parent);
+    }
   }
   delete(): void {
     for (const uri of [...directories]) {
@@ -296,9 +321,14 @@ export const Paths = {
 };
 
 /** Put a file on the fake disk, as a download from an earlier run would. */
-export function writeFakeFile(uri: string, bytes: number): void {
+export function writeFakeFile(
+  uri: string,
+  bytes: number,
+  modifiedAt = 0,
+): void {
   directories.add(parentOf(uri));
   files.set(uri, bytes);
+  modified.set(uri, modifiedAt);
 }
 
 export function fakeFileExists(uri: string): boolean {
@@ -323,6 +353,7 @@ export function fakeFileText(uri: string): string | null {
 export function resetFileSystem(): void {
   files.clear();
   texts.clear();
+  modified.clear();
   directories.clear();
   downloads.length = 0;
 }

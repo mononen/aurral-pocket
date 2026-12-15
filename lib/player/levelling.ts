@@ -48,7 +48,7 @@ function loudnessOf(item: PlayerTrack): number | null | undefined {
 }
 
 /** The share of full volume that levels the track. Over 1 turns it up. */
-function levelFor(item: PlayerTrack | null): number {
+export function levelFor(item: PlayerTrack | null): number {
   const leveling = levelingChoice(getPlaybackSettings());
   const lufs = item && leveling ? loudnessOf(item) : null;
   return typeof lufs === "number" && leveling

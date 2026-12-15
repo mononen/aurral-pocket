@@ -137,6 +137,7 @@ describe("PlaybackStorageScreen", () => {
       cacheBytes: 2_000_000_000,
       wifiOnly: true,
       autoplay: false,
+      blend: false,
       levelLoudTracks: false,
       turnUpQuietTracks: true,
       keepScreenOnWithLyrics: false,

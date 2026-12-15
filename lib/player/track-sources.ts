@@ -65,7 +65,7 @@ export function readQueueQuality() {
 }
 
 /** A track saved offline or fetched ahead plays from its file. */
-function localFilePath(item: PlayerTrack): string | null {
+export function localFilePath(item: PlayerTrack): string | null {
   const profile = transcodeFor(item);
   return savedCopyOf(item, profile) ?? cachedFilePath(item.id, profile);
 }
@@ -110,7 +110,7 @@ function streamUrlOf(item: PlayerTrack): string {
   return (queueStreamsMp4 && mp4CopyUrl(item.streamPath)) || item.url;
 }
 
-function transcodeFor(item: PlayerTrack): PrefetchTrack["transcode"] {
+export function transcodeFor(item: PlayerTrack): PrefetchTrack["transcode"] {
   if (!item.streamPath || item.isPreview) return undefined;
   return transcodeForSource(queueTranscoding, queueMetered, item);
 }
@@ -373,9 +373,9 @@ export function switchToLocalFiles(): void {
  * was evicted or cleared goes back to its stream. The engine keeps the track
  * it's playing as it is.
  */
-export function followCachedFiles(trackIds: string[]): void {
+export function followCachedFiles(trackIds: string[]): Promise<void> {
   const changed = new Set(trackIds);
-  void inTurn(async () => {
+  return inTurn(async () => {
     if (!player.currentPlaylistId || !player.queueAlbumContext) return;
     const items = player.queueOrder.filter(
       (item) =>

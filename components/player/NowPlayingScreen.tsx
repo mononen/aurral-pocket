@@ -75,6 +75,11 @@ import { Skeleton } from "@/components/ui/Skeleton";
 import { Text } from "@/components/ui/Text";
 import { IS_ANDROID, IS_IOS } from "@/constants/platform";
 import { Fonts } from "@/constants/theme";
+import {
+  setPlaybackSettings,
+  usePlaybackSettings,
+} from "@/lib/player/playback-settings";
+import { serverListsFeature } from "@/lib/server-health";
 import { useLyricsOpen } from "@/contexts/now-playing-context";
 import { useAddTrackToLibrary } from "@/hooks/library/use-add-track-to-library";
 import { jobLibraryRequest } from "@/lib/library-downloads";
@@ -166,6 +171,7 @@ export function NowPlayingScreen() {
   const track = useCurrentTrack();
   const state = usePlaybackState();
   const modes = usePlayerModes();
+  const { blend } = usePlaybackSettings();
   const colors = PlayerColors[useColorScheme()];
   const tint = useCoverTint(track);
   const [showQueue, setShowQueue] = useState(false);
@@ -683,6 +689,31 @@ export function NowPlayingScreen() {
                       style={styles.modeSymbol}
                     />
                   </Pressable>
+                  {IS_IOS && serverListsFeature("automix") && (
+                    <Pressable
+                      onPress={() => setPlaybackSettings({ blend: !blend })}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: blend }}
+                      accessibilityLabel="Blend transitions"
+                      style={styles.modeButton}
+                    >
+                      <AppIcon
+                        name="blend"
+                        size={MODE_ICON_SIZE}
+                        color={blend ? colors.brand : colors.subtle}
+                        style={styles.modeSymbol}
+                      />
+                      {blend && (
+                        <View
+                          style={[
+                            styles.modeDot,
+                            { backgroundColor: colors.brand },
+                          ]}
+                        />
+                      )}
+                    </Pressable>
+                  )}
                 </View>
                 <View style={styles.toolbar}>
                   <OutputButton

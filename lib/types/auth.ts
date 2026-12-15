@@ -60,7 +60,9 @@ export type ServerFeature =
   // Reviewed, not adopted: only Aurral Desktop uses these.
   | "desktopApp"
   | "desktopHubSignIn"
-  | "desktopOidcSignIn";
+  | "desktopOidcSignIn"
+  // Blend: Aurral prepares beat grids and stems so Pocket mixes tracks on iOS.
+  | "automix";
 
 /** The app contract a server implements, from `GET /health/bootstrap`. */
 export type ApiContract = {

@@ -50,6 +50,8 @@ export type PlaybackSettings = {
    * aurral.org link made for each song.
    */
   discordTrackLinks: boolean;
+  /** iOS only: tracks Aurral has analyzed mix into each other at their ends. */
+  blend: boolean;
   transcoding: TranscodingSettings;
 };
 
@@ -81,6 +83,7 @@ export const DEFAULT_PLAYBACK_SETTINGS: PlaybackSettings = {
   googleCast: false,
   castRelayDevices: [],
   discordTrackLinks: false,
+  blend: false,
   transcoding: DEFAULT_TRANSCODING,
 };
 
@@ -287,6 +290,7 @@ function parse(raw: string | null): PlaybackSettings {
           )
         : DEFAULT_PLAYBACK_SETTINGS.castRelayDevices,
       discordTrackLinks: value.discordTrackLinks === true,
+      blend: value.blend === true,
       transcoding: parseTranscoding(value.transcoding),
     };
   } catch {

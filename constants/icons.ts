@@ -23,6 +23,7 @@ export const ICONS = {
     ios: "text.line.last.and.arrowtriangle.forward",
     android: "queue_music",
   },
+  blend: { ios: "arrow.triangle.merge", android: "merge" },
   block: { ios: "nosign", android: "block" },
   cancel: { ios: "xmark.circle", android: "cancel" },
   clear: { ios: "xmark.circle.fill", android: "cancel", filled: true },

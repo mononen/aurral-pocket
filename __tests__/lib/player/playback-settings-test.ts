@@ -49,6 +49,7 @@ describe("playback settings", () => {
       googleCast: false,
       castRelayDevices: [],
       discordTrackLinks: false,
+      blend: false,
       transcoding: settings.DEFAULT_PLAYBACK_SETTINGS.transcoding,
     });
   });
@@ -96,6 +97,7 @@ describe("playback settings", () => {
       googleCast: true,
       castRelayDevices: ["kitchen"],
       discordTrackLinks: true,
+      blend: false,
       transcoding,
     });
   });
@@ -172,6 +174,7 @@ describe("playback settings", () => {
       googleCast: false,
       castRelayDevices: [],
       discordTrackLinks: false,
+      blend: false,
       transcoding: { ...settings.DEFAULT_PLAYBACK_SETTINGS.transcoding, wifi },
     });
   });

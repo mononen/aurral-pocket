@@ -10,6 +10,7 @@ import ArrowForward from "@expo/material-symbols/arrow_forward.xml";
 import Artist from "@expo/material-symbols/artist.xml";
 import BarChart from "@expo/material-symbols/bar_chart.xml";
 import Block from "@expo/material-symbols/block.xml";
+import Merge from "@expo/material-symbols/merge.xml";
 import Bookmark from "@expo/material-symbols/bookmark.xml";
 import Bluetooth from "@expo/material-symbols/bluetooth.xml";
 import Computer from "@expo/material-symbols/computer.xml";
@@ -124,6 +125,7 @@ export const ANDROID_DRAWABLES: Record<IconKey, ImageSourcePropType> = {
   addToLibrary: LibraryAdd,
   addToPlaylist: PlaylistAdd,
   addToQueue: QueueMusic,
+  blend: Merge,
   block: Block,
   cancel: Cancel,
   clear: Cancel,

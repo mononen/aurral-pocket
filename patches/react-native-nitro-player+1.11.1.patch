@@ -251,7 +251,7 @@ index 4bedfa5..c2c7fe4 100644
          <service
              android:name="androidx.work.impl.foreground.SystemForegroundService"
 diff --git a/node_modules/react-native-nitro-player/android/src/main/java/com/margelo/nitro/nitroplayer/HybridTrackPlayer.kt b/node_modules/react-native-nitro-player/android/src/main/java/com/margelo/nitro/nitroplayer/HybridTrackPlayer.kt
-index 94ba890..d36822f 100644
+index 94ba890..43e5e63 100644
 --- a/node_modules/react-native-nitro-player/android/src/main/java/com/margelo/nitro/nitroplayer/HybridTrackPlayer.kt
 +++ b/node_modules/react-native-nitro-player/android/src/main/java/com/margelo/nitro/nitroplayer/HybridTrackPlayer.kt
 @@ -8,6 +8,7 @@ import com.margelo.nitro.NitroModules
@@ -270,16 +270,25 @@ index 94ba890..d36822f 100644
  import com.margelo.nitro.nitroplayer.core.setVolumeOnQueue
  import com.margelo.nitro.nitroplayer.core.skipToIndexInternal
  import com.margelo.nitro.nitroplayer.core.skipToNextOnQueue
-@@ -92,6 +94,8 @@ class HybridTrackPlayer : HybridTrackPlayerSpec() {
+@@ -92,6 +94,17 @@ class HybridTrackPlayer : HybridTrackPlayerSpec() {
  
      override fun setVolume(volume: Double): Promise<Unit> = enqueue { core.setVolumeOnQueue(volume) }
  
 +    override fun setTrackBoosts(boosts: Map<String, Double>): Promise<Unit> = enqueue { core.setTrackBoostsOnQueue(boosts) }
 +
++    // Blend is iOS-only; these exist to satisfy the shared spec.
++    override fun setBlendEnabled(enabled: Boolean): Promise<Unit> = enqueue { }
++
++    override fun armBlend(planJson: String): Promise<Boolean> = enqueue { false }
++
++    override fun cancelBlend(): Promise<Unit> = enqueue { }
++
++    override fun measureBlendAlignment(filesJson: String): Promise<Double> = enqueue { -1.0 }
++
      override fun configure(config: PlayerConfig): Promise<Unit> = enqueue { core.configureOnQueue(config) }
  
      // ── Queue / state reads ───────────────────────────────────────────────────
-@@ -100,6 +104,8 @@ class HybridTrackPlayer : HybridTrackPlayerSpec() {
+@@ -100,6 +113,8 @@ class HybridTrackPlayer : HybridTrackPlayerSpec() {
  
      override fun getState(): Promise<PlayerState> = enqueue { core.getStateInternal() }
  
@@ -2282,10 +2291,10 @@ index f9f8f76..72910d5 100644
  
      fun showCastPicker(activity: Activity) = Unit
 diff --git a/node_modules/react-native-nitro-player/ios/HybridTrackPlayer.swift b/node_modules/react-native-nitro-player/ios/HybridTrackPlayer.swift
-index 738910f..dafab49 100644
+index 738910f..31e5dbb 100644
 --- a/node_modules/react-native-nitro-player/ios/HybridTrackPlayer.swift
 +++ b/node_modules/react-native-nitro-player/ios/HybridTrackPlayer.swift
-@@ -92,6 +92,10 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
+@@ -92,6 +92,40 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
      enqueue { self.core.setVolumeOnQueue(volume: volume) }
    }
  
@@ -2293,10 +2302,40 @@ index 738910f..dafab49 100644
 +    enqueue { LevelBoost.shared.setBoosts(boosts) }
 +  }
 +
++  // MARK: - Blend
++
++  func setBlendEnabled(enabled: Bool) throws -> Promise<Void> {
++    enqueue { BlendCore.shared.setEnabled(enabled) }
++  }
++
++  func armBlend(planJson: String) throws -> Promise<Bool> {
++    // Resolved once the transition is rendered, so not through `enqueue`
++    let promise = Promise<Bool>()
++    core.playerQueue.async {
++      BlendCore.shared.arm(planJson: planJson) { promise.resolve(withResult: $0) }
++    }
++    return promise
++  }
++
++  func cancelBlend() throws -> Promise<Void> {
++    enqueue { BlendCore.shared.cancel(restoreQueue: true) }
++  }
++
++  func measureBlendAlignment(filesJson: String) throws -> Promise<Double> {
++    let promise = Promise<Double>()
++    BlendCore.shared.measureAlignment(filesJson: filesJson) { result in
++      switch result {
++      case .success(let lag): promise.resolve(withResult: lag)
++      case .failure(let error): promise.reject(withError: error)
++      }
++    }
++    return promise
++  }
++
    func configure(config: PlayerConfig) throws -> Promise<Void> {
      enqueueThrowing {
        // Checked first: a bad button config rejects before anything else is applied
-@@ -138,6 +142,10 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
+@@ -138,6 +172,10 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
      enqueue { self.core.getStateInternal() }
    }
  
@@ -2307,6 +2346,894 @@ index 738910f..dafab49 100644
    func getCurrentTrackIndex() throws -> Promise<Double> {
      enqueue { Double(self.core.currentTrackIndex) }
    }
+diff --git a/node_modules/react-native-nitro-player/ios/blend/BlendCore.swift b/node_modules/react-native-nitro-player/ios/blend/BlendCore.swift
+new file mode 100644
+index 0000000..64f84f4
+--- /dev/null
++++ b/node_modules/react-native-nitro-player/ios/blend/BlendCore.swift
+@@ -0,0 +1,882 @@
++//
++//  BlendCore.swift
++//  NitroPlayer
++//
++//  Blend: a DJ-style transition between two queued tracks. The app plans it (the recipe) and
++//  hands it over once the next track's file is local. The core renders the incoming track's side
++//  of the overlap ahead of time, and the audio tap then mixes the outgoing track with it live.
++//  The outgoing item is cut where the overlap ends, and the queued next item is replaced by one
++//  that starts where the rendered part leaves off (the handoff item).
++//
++
++import Accelerate
++import AVFoundation
++import CoreMedia
++import Foundation
++
++private var blendHandoffKey: UInt8 = 0
++
++extension AVPlayerItem {
++  /// True for an item that starts partway into its track, where a Blend left off. Its
++  /// `streamOffset` is that point; the track's own start plays only as the Blend's rendered part.
++  var isBlendHandoff: Bool {
++    get { objc_getAssociatedObject(self, &blendHandoffKey) as? Bool ?? false }
++    set { objc_setAssociatedObject(self, &blendHandoffKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
++  }
++}
++
++extension TrackPlayerCore {
++  /// Seeks the current item when it is a Blend handoff. A seek before the point the item starts
++  /// at plays the whole track from a plain item; a seek past it stays in the handoff item.
++  /// False when the current item isn't one. Must be called on playerQueue.
++  func seekBlendHandoff(to position: Double) -> Bool {
++    guard let player, let item = player.currentItem, item.isBlendHandoff else { return false }
++    let target = max(0, position)
++    if target >= item.streamOffset {
++      guard item.status == .readyToPlay else {
++        seekWhenReady(item, to: target)
++        return true
++      }
++      isManuallySeeked = true
++      let time = CMTime(seconds: target - item.streamOffset, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
++      player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
++      return true
++    }
++    guard let trackId = item.trackId, let track = findTrackById(trackId),
++      let plain = createGaplessPlayerItem(for: track, isPreload: false)
++    else { return false }
++    // The track carries on in a new item, so nothing reads it as a track change.
++    suppressTrackChangeEmit = true
++    player.replaceCurrentItem(with: plain)
++    seekWhenReady(plain, to: target)
++    if intendedToPlay, !isInterrupted {
++      player.playImmediately(atRate: Float(currentPlaybackSpeed))
++    }
++    return true
++  }
++}
++
++final class BlendCore {
++  static let shared = BlendCore()
++
++  /// The least time a Blend needs between arming and its start, in seconds.
++  private static let minLead: Double = 8
++  /// Seconds of the incoming track played ahead of the overlap, so the stretch has settled when
++  /// the overlap starts.
++  private static let preRoll: Double = 1
++  /// Where the low band ends, in Hz.
++  private static let lowCutoff: Double = 145
++  /// The longest overlap that is rendered, in seconds.
++  private static let maxOverlap: Double = 180
++  private static let alignmentWindow: Double = 10
++  private static let alignmentMaxLag = 4096
++
++  private init() {}
++
++  // MARK: - Shared with the render thread
++
++  /// Guards `armed`. The render thread only tries it, and plays the buffer as it is when the
++  /// player queue holds it.
++  private let lock: UnsafeMutablePointer<os_unfair_lock> = {
++    let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
++    lock.initialize(to: os_unfair_lock())
++    return lock
++  }()
++  private var armed: ArmedMix?
++
++  /// What the tap runs at, set as it prepares.
++  var tapSampleRate: Double = 0
++  var tapIsFloat32 = false
++
++  // MARK: - Owned by playerQueue
++
++  private(set) var enabled = false
++  private var generation = 0
++  private var outgoingId: String?
++  private var incomingId: String?
++  private weak var outgoingItem: AVPlayerItem?
++  private weak var handoffItem: AVPlayerItem?
++
++  private let renderQueue = DispatchQueue(label: "com.nitroplayer.blend.render", qos: .utility)
++
++  func tapPrepared(_ format: AudioStreamBasicDescription) {
++    tapSampleRate = format.mSampleRate
++    tapIsFloat32 =
++      format.mFormatID == kAudioFormatLinearPCM && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
++      && format.mBitsPerChannel == 32
++  }
++
++  // MARK: - Switch
++
++  /// Must be called on playerQueue.
++  func setEnabled(_ value: Bool) {
++    guard value != enabled else { return }
++    enabled = value
++    if !value { cancel(restoreQueue: true) }
++    // The queued items take the tap (or lose it) now, like the equalizer's switch does, so the
++    // pipeline stays the same from one item to the next. The playing one keeps what it has:
++    // changing the mix of an item that plays rebuilds its pipeline.
++    guard let player = TrackPlayerCore.shared.player else { return }
++    for item in player.items() where item !== player.currentItem {
++      EqualizerCore.shared.applyAudioMix(to: item)
++    }
++  }
++
++  // MARK: - Following the player
++
++  /// The player moved to another item. Must be called on playerQueue.
++  func play(trackId: String?) {
++    guard outgoingId != nil else { return }
++    let current = TrackPlayerCore.shared.player?.currentItem
++    if let handoff = handoffItem, current === handoff {
++      // The player moved on into the handoff item: the Blend is over.
++      generation &+= 1
++      _ = unpublish()
++      outgoingId = nil
++      incomingId = nil
++      outgoingItem = nil
++      handoffItem = nil
++      return
++    }
++    if trackId == outgoingId, current === outgoingItem { return }
++    cancel(restoreQueue: true)
++  }
++
++  /// The queue behind the playing item changed. Must be called on playerQueue.
++  func queueDidChange() {
++    guard outgoingId != nil, let player = TrackPlayerCore.shared.player else { return }
++    let items = player.items()
++    if items.count >= 2, items[0] === outgoingItem, items[1] === handoffItem { return }
++    cancel(restoreQueue: true)
++  }
++
++  /// Tracks were updated; a new item for the incoming one replaces the handoff item. Must be
++  /// called on playerQueue.
++  func tracksUpdated(_ trackIds: Set<String>) {
++    if let incomingId, trackIds.contains(incomingId) { cancel(restoreQueue: true) }
++  }
++
++  // MARK: - Arming
++
++  /// Renders a Blend from the playing track into the next queued one, and resolves whether it is
++  /// armed. Must be called on playerQueue.
++  func arm(planJson: String, completion: @escaping (Bool) -> Void) {
++    cancel(restoreQueue: true)
++    let core = TrackPlayerCore.shared
++    guard enabled, !core.isCasting, core.currentPlaybackSpeed == 1, tapSampleRate >= 8000, tapIsFloat32,
++      let plan = try? JSONDecoder().decode(Plan.self, from: Data(planJson.utf8)), plan.isUsable,
++      let player = core.player, let item = player.currentItem, item.trackId == plan.outgoingId,
++      item.status == .readyToPlay, item.audioMix != nil,
++      let outgoingTrack = core.findTrackById(plan.outgoingId), !core.seeksByTimeOffset(outgoingTrack)
++    else {
++      completion(false)
++      return
++    }
++    let items = player.items()
++    guard items.count >= 2, items[0] === item, items[1].trackId == plan.incomingId,
++      plan.recipe.outgoingStartSec - item.trackTimeSeconds >= Self.minLead,
++      plan.files.all.allSatisfy({ FileManager.default.fileExists(atPath: Self.localPath($0)) })
++    else {
++      completion(false)
++      return
++    }
++    let token = generation
++    let sampleRate = tapSampleRate
++    let queued = items[1]
++    renderQueue.async { [weak self] in
++      let outcome = Result {
++        (
++          mix: try Self.render(plan: plan, sampleRate: sampleRate),
++          composition: try Self.makeHandoffComposition(
++            path: Self.localPath(plan.files.incoming), from: plan.recipe.incomingEndSec)
++        )
++      }
++      core.playerQueue.async {
++        guard let self else {
++          completion(false)
++          return
++        }
++        switch outcome {
++        case .success(let rendered):
++          completion(
++            self.finishArming(
++              plan: plan, mix: rendered.mix, composition: rendered.composition, token: token, item: item,
++              queued: queued))
++        case .failure(let error):
++          NitroPlayerLogger.note("blend render failed track=\(plan.incomingId) error=\(error)")
++          completion(false)
++        }
++      }
++    }
++  }
++
++  /// Installs a rendered Blend, if the player is still where it was armed. playerQueue.
++  private func finishArming(
++    plan: Plan, mix: ArmedMix, composition: AVMutableComposition, token: Int, item: AVPlayerItem,
++    queued: AVPlayerItem
++  ) -> Bool {
++    guard token == generation, let player = TrackPlayerCore.shared.player, player.currentItem === item else {
++      return false
++    }
++    let items = player.items()
++    guard items.count >= 2, items[1] === queued else { return false }
++    guard plan.recipe.outgoingStartSec - item.trackTimeSeconds >= 1 else {
++      NitroPlayerLogger.note("blend armed too late track=\(plan.outgoingId)")
++      return false
++    }
++    let handoff = AVPlayerItem(asset: composition)
++    handoff.trackId = plan.incomingId
++    handoff.streamOffset = plan.recipe.incomingEndSec
++    handoff.isBlendHandoff = true
++    EqualizerCore.shared.applyAudioMix(to: handoff)
++    player.remove(queued)
++    player.insert(handoff, after: item)
++    // The outgoing item counts from its stream's start, which isn't the track's when it is a
++    // converted stream that restarted.
++    let offsetFrames = Int64((item.streamOffset * mix.sampleRate).rounded())
++    mix.trackOffsetFrames = offsetFrames
++    item.forwardPlaybackEndTime = CMTime(
++      value: mix.startFrame + Int64(mix.frames) - offsetFrames, timescale: CMTimeScale(mix.sampleRate))
++    outgoingId = plan.outgoingId
++    incomingId = plan.incomingId
++    outgoingItem = item
++    handoffItem = handoff
++    publish(mix)
++    NitroPlayerLogger.note(
++      "blend armed out=\(plan.outgoingId) in=\(plan.incomingId) kind=\(plan.recipe.kind) at=\(Int(plan.recipe.outgoingStartSec))s for=\(Int(plan.recipe.durationSec))s")
++    return true
++  }
++
++  /// Drops an armed Blend. With `restoreQueue`, the handoff item is replaced by a plain one for
++  /// the same track. Must be called on playerQueue.
++  func cancel(restoreQueue: Bool) {
++    generation &+= 1
++    let wasArmed = unpublish() != nil
++    let item = outgoingItem
++    let handoff = handoffItem
++    outgoingId = nil
++    incomingId = nil
++    outgoingItem = nil
++    handoffItem = nil
++    if wasArmed { item?.forwardPlaybackEndTime = .invalid }
++    guard restoreQueue, let handoff else { return }
++    let core = TrackPlayerCore.shared
++    guard let player = core.player, let index = player.items().firstIndex(where: { $0 === handoff }), index > 0,
++      let trackId = handoff.trackId, let track = core.findTrackById(trackId),
++      let plain = core.createGaplessPlayerItem(for: track, isPreload: false)
++    else { return }
++    let before = player.items()[index - 1]
++    player.remove(handoff)
++    player.insert(plain, after: before)
++  }
++
++  private func publish(_ mix: ArmedMix) {
++    os_unfair_lock_lock(lock)
++    let previous = armed
++    armed = mix
++    os_unfair_lock_unlock(lock)
++    withExtendedLifetime(previous) {}
++  }
++
++  private func unpublish() -> ArmedMix? {
++    os_unfair_lock_lock(lock)
++    let previous = armed
++    armed = nil
++    os_unfair_lock_unlock(lock)
++    return previous
++  }
++
++  // MARK: - Render thread
++
++  /// Mixes the outgoing track with the rendered incoming one, in place, while the Blend's window
++  /// plays. `sourceRange` is where the buffer sits in the item's own time. Called on the audio
++  /// render thread: nothing here allocates or waits.
++  func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, sourceRange: CMTimeRange) {
++    guard frames > 0, !buffers.isEmpty, os_unfair_lock_trylock(lock) else { return }
++    defer { os_unfair_lock_unlock(lock) }
++    guard let mix = armed, tapIsFloat32, tapSampleRate == mix.sampleRate else { return }
++    let time = sourceRange.start
++    guard time.isNumeric, time.timescale > 0 else { return }
++    let raw = Int64((Double(time.value) * mix.sampleRate / Double(time.timescale)).rounded())
++    // Near the item's end the tap's time counts up from below zero to the next item's start (see
++    // BoostLimiter), and the next item starts where this one is cut.
++    let start = raw < 0 ? mix.startFrame + Int64(mix.frames) + raw : raw + mix.trackOffsetFrames
++
++    // The part of this buffer that falls inside the window.
++    let first = Int(max(0, min(Int64(frames), mix.startFrame - start)))
++    let windowStart = Int(max(0, start + Int64(first) - mix.startFrame))
++    let count = min(frames - first, mix.frames - windowStart)
++    // Buffer times come as fractions of a second and round, so one frame of drift is no seek.
++    let drift = start &- mix.expectedNext
++    if drift > 1 || drift < -1 { mix.primed = false }
++    mix.expectedNext = start + Int64(frames)
++    guard count > 0 else { return }
++
++    var left: UnsafeMutablePointer<Float>?
++    var right: UnsafeMutablePointer<Float>?
++    var stride = 1
++    if buffers.count >= 2 {
++      guard buffers[0].mNumberChannels == 1, buffers[1].mNumberChannels == 1 else { return }
++      left = buffers[0].mData?.assumingMemoryBound(to: Float.self)
++      right = buffers[1].mData?.assumingMemoryBound(to: Float.self)
++    } else {
++      guard let data = buffers[0].mData?.assumingMemoryBound(to: Float.self) else { return }
++      let channels = Int(buffers[0].mNumberChannels)
++      left = data
++      if channels >= 2 {
++        right = data + 1
++        stride = channels
++      }
++    }
++
++    let alpha = mix.alpha
++    var lowLeft = mix.lowLeft
++    var lowRight = mix.lowRight
++    var primed = mix.primed
++    for i in 0..<count {
++      let n = windowStart + i
++      let at = (first + i) * stride
++      let gain = mix.gain[n]
++      let low = mix.low[n]
++      let rest = mix.rest[n]
++      if let left {
++        var a = left[at] * rest
++        if let delta = mix.deltaLeft { a += delta[n] }
++        if !primed { lowLeft = a }
++        lowLeft += alpha * (a - lowLeft)
++        left[at] = (a - lowLeft) * gain + lowLeft * low + mix.incomingLeft[n]
++      }
++      if let right {
++        var a = right[at] * rest
++        if let delta = mix.deltaRight { a += delta[n] }
++        if !primed { lowRight = a }
++        lowRight += alpha * (a - lowRight)
++        right[at] = (a - lowRight) * gain + lowRight * low + mix.incomingRight[n]
++      }
++      primed = true
++    }
++    mix.lowLeft = lowLeft
++    mix.lowRight = lowRight
++    mix.primed = primed
++  }
++
++  // MARK: - Alignment probe
++
++  /// The lag, in frames, at which the stems (vocals + drums) best line up with the original over
++  /// a window of the track: positive when the stems come later. `filesJson` is
++  /// `{ original, vocals, drums }` local paths.
++  func measureAlignment(filesJson: String, completion: @escaping (Result<Double, Error>) -> Void) {
++    renderQueue.async {
++      do {
++        let files = try JSONDecoder().decode(AlignmentFiles.self, from: Data(filesJson.utf8))
++        completion(.success(try Self.alignmentLag(files: files)))
++      } catch {
++        completion(.failure(error))
++      }
++    }
++  }
++
++  private static func alignmentLag(files: AlignmentFiles) throws -> Double {
++    let originalPath = localPath(files.original)
++    let probe = try AVAudioFile(forReading: URL(fileURLWithPath: originalPath))
++    let sampleRate = probe.processingFormat.sampleRate
++    let total = Double(probe.length) / sampleRate
++    let start = max(0, min(total * 0.4, total - alignmentWindow))
++    let frames = Int(alignmentWindow * sampleRate)
++    let margin = alignmentMaxLag
++    let original = try readWindow(path: originalPath, startSec: start, frames: frames, sampleRate: sampleRate)
++    let vocals = try readWindow(
++      path: localPath(files.vocals), startSec: start - Double(margin) / sampleRate, frames: frames + 2 * margin,
++      sampleRate: sampleRate)
++    let drums = try readWindow(
++      path: localPath(files.drums), startSec: start - Double(margin) / sampleRate, frames: frames + 2 * margin,
++      sampleRate: sampleRate)
++
++    let reference = zip(original.left, original.right).map { ($0 + $1) * 0.5 }
++    var stems = [Float](repeating: 0, count: frames + 2 * margin)
++    for k in stems.indices {
++      stems[k] = (vocals.left[k] + vocals.right[k] + drums.left[k] + drums.right[k]) * 0.5
++    }
++    var bestLag = 0
++    var best = -Float.infinity
++    reference.withUnsafeBufferPointer { ref in
++      stems.withUnsafeBufferPointer { mixed in
++        for lag in -margin...margin {
++          var sum: Float = 0
++          vDSP_dotpr(ref.baseAddress!, 1, mixed.baseAddress! + (margin + lag), 1, &sum, vDSP_Length(frames))
++          if sum > best {
++            best = sum
++            bestLag = lag
++          }
++        }
++      }
++    }
++    return Double(bestLag)
++  }
++
++  // MARK: - Rendering
++
++  fileprivate final class ArmedMix {
++    let sampleRate: Double
++    /// Where the window starts and how long it is, in the outgoing track's frames.
++    let startFrame: Int64
++    let frames: Int
++    var trackOffsetFrames: Int64 = 0
++    let alpha: Float
++    /// Per frame of the window: the outgoing track's high-band gain, its low-band gain, and the
++    /// gain of its original (against its stems).
++    let gain: UnsafeMutablePointer<Float>
++    let low: UnsafeMutablePointer<Float>
++    let rest: UnsafeMutablePointer<Float>
++    /// What the stems add to or take from the original.
++    let deltaLeft: UnsafeMutablePointer<Float>?
++    let deltaRight: UnsafeMutablePointer<Float>?
++    /// The incoming track, rendered and leveled.
++    let incomingLeft: UnsafeMutablePointer<Float>
++    let incomingRight: UnsafeMutablePointer<Float>
++
++    // The render thread's own state.
++    var expectedNext = Int64.min
++    var primed = false
++    var lowLeft: Float = 0
++    var lowRight: Float = 0
++
++    init(
++      sampleRate: Double, startFrame: Int64, frames: Int, gain: [Float], low: [Float], rest: [Float],
++      deltaLeft: [Float]?, deltaRight: [Float]?, incomingLeft: [Float], incomingRight: [Float]
++    ) {
++      self.sampleRate = sampleRate
++      self.startFrame = startFrame
++      self.frames = frames
++      alpha = Float(1 - exp(-2 * Double.pi * BlendCore.lowCutoff / sampleRate))
++      self.gain = Self.copy(gain)
++      self.low = Self.copy(low)
++      self.rest = Self.copy(rest)
++      self.deltaLeft = deltaLeft.map(Self.copy)
++      self.deltaRight = deltaRight.map(Self.copy)
++      self.incomingLeft = Self.copy(incomingLeft)
++      self.incomingRight = Self.copy(incomingRight)
++    }
++
++    private static func copy(_ values: [Float]) -> UnsafeMutablePointer<Float> {
++      let pointer = UnsafeMutablePointer<Float>.allocate(capacity: max(1, values.count))
++      values.withUnsafeBufferPointer { source in
++        if let base = source.baseAddress { pointer.initialize(from: base, count: values.count) }
++      }
++      return pointer
++    }
++
++    deinit {
++      gain.deallocate()
++      low.deallocate()
++      rest.deallocate()
++      deltaLeft?.deallocate()
++      deltaRight?.deallocate()
++      incomingLeft.deallocate()
++      incomingRight.deallocate()
++    }
++  }
++
++  private enum BlendError: Error {
++    case format
++    case decode
++    case render
++    case noAudio
++    case tooShort
++  }
++
++  /// Renders both sides of the overlap, at `sampleRate`, as the tap will play them.
++  private static func render(plan: Plan, sampleRate: Double) throws -> ArmedMix {
++    let recipe = plan.recipe
++    let steps = recipe.rateSteps.map { (wall: $0[0], rate: $0[1]) }
++    let startFrame = Int64((recipe.outgoingStartSec * sampleRate).rounded())
++    let endFrame = Int64((recipe.outgoingEndSec * sampleRate).rounded())
++    let frames = Int(endFrame - startFrame)
++    guard frames > 0 else { throw BlendError.render }
++
++    // The outgoing track: the original is what plays, so the stems add their difference.
++    var gainCurve = Curve(recipe.automation["outgoing.gain"])
++    var lowCurve = Curve(recipe.automation["outgoing.low"])
++    var restCurve = Curve(recipe.automation["outgoing.rest"])
++    var vocalsCurve = Curve(recipe.automation["outgoing.vocals"])
++    var drumsCurve = Curve(recipe.automation["outgoing.drums"])
++    let outgoingVocals = try readStem(
++      plan.files.outgoingVocals, used: recipe.usesStems, startSec: recipe.outgoingStartSec, frames: frames,
++      sampleRate: sampleRate)
++    let outgoingDrums = try readStem(
++      plan.files.outgoingDrums, used: recipe.usesStems, startSec: recipe.outgoingStartSec, frames: frames,
++      sampleRate: sampleRate)
++    let hasDelta = outgoingVocals != nil || outgoingDrums != nil
++    var gain = [Float](repeating: 1, count: frames)
++    var low = [Float](repeating: 1, count: frames)
++    var rest = [Float](repeating: 1, count: frames)
++    var deltaLeft = [Float](repeating: 0, count: hasDelta ? frames : 0)
++    var deltaRight = [Float](repeating: 0, count: hasDelta ? frames : 0)
++    for n in 0..<frames {
++      let t = Double(n) / sampleRate
++      gain[n] = Float(gainCurve.value(at: t))
++      low[n] = Float(lowCurve.value(at: t))
++      let base = restCurve.value(at: t)
++      rest[n] = Float(base)
++      if hasDelta {
++        if let vocals = outgoingVocals {
++          let weight = Float(vocalsCurve.value(at: t) - base)
++          deltaLeft[n] += vocals.left[n] * weight
++          deltaRight[n] += vocals.right[n] * weight
++        }
++        if let drums = outgoingDrums {
++          let weight = Float(drumsCurve.value(at: t) - base)
++          deltaLeft[n] += drums.left[n] * weight
++          deltaRight[n] += drums.right[n] * weight
++        }
++      }
++    }
++
++    // The incoming track: its layers mixed in source time, stretched, then split into bands.
++    let incoming = try renderIncoming(plan: plan, steps: steps, sampleRate: sampleRate, frames: frames)
++
++    return ArmedMix(
++      sampleRate: sampleRate, startFrame: startFrame, frames: frames, gain: gain, low: low, rest: rest,
++      deltaLeft: hasDelta ? deltaLeft : nil, deltaRight: hasDelta ? deltaRight : nil,
++      incomingLeft: incoming.left, incomingRight: incoming.right)
++  }
++
++  private static func renderIncoming(
++    plan: Plan, steps: [(wall: Double, rate: Double)], sampleRate: Double, frames: Int
++  ) throws -> (left: [Float], right: [Float]) {
++    let recipe = plan.recipe
++    let firstRate = steps[0].rate
++    let sourceStart = recipe.incomingStartSec - firstRate * preRoll
++    let sourceEnd = recipe.incomingEndSec + 0.5
++    let sourceFrames = Int(((sourceEnd - sourceStart) * sampleRate).rounded(.up))
++    let original = try readWindow(
++      path: localPath(plan.files.incoming), startSec: sourceStart, frames: sourceFrames, sampleRate: sampleRate)
++    let vocals = try readStem(
++      plan.files.incomingVocals, used: recipe.usesStems, startSec: sourceStart, frames: sourceFrames,
++      sampleRate: sampleRate)
++    let drums = try readStem(
++      plan.files.incomingDrums, used: recipe.usesStems, startSec: sourceStart, frames: sourceFrames,
++      sampleRate: sampleRate)
++
++    var restCurve = Curve(recipe.automation["incoming.rest"])
++    var vocalsCurve = Curve(recipe.automation["incoming.vocals"])
++    var drumsCurve = Curve(recipe.automation["incoming.drums"])
++    var clock = StepClock(startSec: recipe.incomingStartSec, steps: steps)
++    var layerLeft = [Float](repeating: 0, count: sourceFrames)
++    var layerRight = [Float](repeating: 0, count: sourceFrames)
++    for m in 0..<sourceFrames {
++      let wall = clock.wall(forSource: sourceStart + Double(m) / sampleRate)
++      let base = Float(restCurve.value(at: wall))
++      var l = original.left[m] * base
++      var r = original.right[m] * base
++      if let vocals {
++        let weight = Float(vocalsCurve.value(at: wall)) - base
++        l += vocals.left[m] * weight
++        r += vocals.right[m] * weight
++      }
++      if let drums {
++        let weight = Float(drumsCurve.value(at: wall)) - base
++        l += drums.left[m] * weight
++        r += drums.right[m] * weight
++      }
++      layerLeft[m] = l
++      layerRight[m] = r
++    }
++
++    let stretched = try stretch(
++      left: layerLeft, right: layerRight, steps: steps, sampleRate: sampleRate, frames: frames)
++
++    // Bands and leveling, in the overlap's own time.
++    var gainCurve = Curve(recipe.automation["incoming.gain"])
++    var lowCurve = Curve(recipe.automation["incoming.low"])
++    let alpha = Float(1 - exp(-2 * Double.pi * lowCutoff / sampleRate))
++    let scale = Float(plan.incomingLevelScale)
++    var outLeft = [Float](repeating: 0, count: frames)
++    var outRight = [Float](repeating: 0, count: frames)
++    var lowLeft = stretched.left[0]
++    var lowRight = stretched.right[0]
++    for n in 0..<frames {
++      let t = Double(n) / sampleRate
++      let gain = Float(gainCurve.value(at: t)) * scale
++      let lowGain = Float(lowCurve.value(at: t)) * scale
++      let l = stretched.left[n]
++      let r = stretched.right[n]
++      lowLeft += alpha * (l - lowLeft)
++      lowRight += alpha * (r - lowRight)
++      outLeft[n] = (l - lowLeft) * gain + lowLeft * lowGain
++      outRight[n] = (r - lowRight) * gain + lowRight * lowGain
++    }
++    return (outLeft, outRight)
++  }
++
++  /// Time-stretches the incoming layer mix. Takes `frames` of output that start where the
++  /// overlap does, which is `preRoll` seconds (plus the stretch's own delay) into what the
++  /// stretch produces.
++  private static func stretch(
++    left: [Float], right: [Float], steps: [(wall: Double, rate: Double)], sampleRate: Double, frames: Int
++  ) throws -> (left: [Float], right: [Float]) {
++    let preFrames = Int((preRoll * sampleRate).rounded())
++    if steps.allSatisfy({ $0.rate == 1 }) {
++      guard left.count >= preFrames + frames else { throw BlendError.render }
++      return (Array(left[preFrames..<(preFrames + frames)]), Array(right[preFrames..<(preFrames + frames)]))
++    }
++
++    guard let format = AVAudioFormat(
++      commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false)
++    else { throw BlendError.format }
++    let engine = AVAudioEngine()
++    let player = AVAudioPlayerNode()
++    let pitch = AVAudioUnitTimePitch()
++    engine.attach(player)
++    engine.attach(pitch)
++    engine.connect(player, to: pitch, format: format)
++    engine.connect(pitch, to: engine.mainMixerNode, format: format)
++    let maxChunk: AVAudioFrameCount = 4096
++    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxChunk)
++    pitch.rate = Float(steps[0].rate)
++    try engine.start()
++    defer { engine.stop() }
++
++    guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(left.count)),
++      let inputData = input.floatChannelData,
++      let output = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: maxChunk)
++    else { throw BlendError.format }
++    left.withUnsafeBufferPointer { inputData[0].update(from: $0.baseAddress!, count: left.count) }
++    right.withUnsafeBufferPointer { inputData[1].update(from: $0.baseAddress!, count: right.count) }
++    input.frameLength = AVAudioFrameCount(left.count)
++    player.scheduleBuffer(input, completionHandler: nil)
++    player.play()
++
++    // What the stretch adds before the first sample comes out, on top of the pre-roll.
++    let delayFrames = Int((pitch.auAudioUnit.latency * sampleRate).rounded())
++    let drop = preFrames + delayFrames
++    let total = drop + frames
++    // Each step's rate takes over where its wall time falls in the output.
++    let boundaries = steps.map { Int(((preRoll + $0.wall) * sampleRate).rounded()) }
++    var outLeft = [Float](repeating: 0, count: total)
++    var outRight = [Float](repeating: 0, count: total)
++    var produced = 0
++    var step = 0
++    var retries = 0
++    guard let rendered = output.floatChannelData else { throw BlendError.format }
++    while produced < total {
++      while step + 1 < steps.count && produced >= boundaries[step + 1] {
++        step += 1
++        pitch.rate = Float(steps[step].rate)
++      }
++      var chunk = min(Int(maxChunk), total - produced)
++      if step + 1 < steps.count { chunk = min(chunk, max(1, boundaries[step + 1] - produced)) }
++      switch try engine.renderOffline(AVAudioFrameCount(chunk), to: output) {
++      case .success, .insufficientDataFromInputNode:
++        // Past the end of the input what comes out is silence, and the arrays already hold that.
++        let got = min(Int(output.frameLength), chunk)
++        for k in 0..<got {
++          outLeft[produced + k] = rendered[0][k]
++          outRight[produced + k] = rendered[1][k]
++        }
++        produced += chunk
++        retries = 0
++      case .cannotDoInCurrentContext:
++        retries += 1
++        if retries > 100 { throw BlendError.render }
++      case .error:
++        throw BlendError.render
++      @unknown default:
++        throw BlendError.render
++      }
++    }
++    return (Array(outLeft[drop..<total]), Array(outRight[drop..<total]))
++  }
++
++  /// A stem's window, or nil when the recipe doesn't use stems or the track has none.
++  private static func readStem(
++    _ path: String?, used: Bool, startSec: Double, frames: Int, sampleRate: Double
++  ) throws -> (left: [Float], right: [Float])? {
++    guard used, let path else { return nil }
++    return try readWindow(path: localPath(path), startSec: startSec, frames: frames, sampleRate: sampleRate)
++  }
++
++  /// The audio of `path` from `startSec`, as `frames` frames of stereo at `sampleRate`.
++  /// Before the file's start and past its end it is silence.
++  private static func readWindow(
++    path: String, startSec: Double, frames: Int, sampleRate: Double
++  ) throws -> (left: [Float], right: [Float]) {
++    var left = [Float](repeating: 0, count: frames)
++    var right = [Float](repeating: 0, count: frames)
++    let lead = max(0, Int((-startSec * sampleRate).rounded()))
++    var filled = min(lead, frames)
++    guard filled < frames else { return (left, right) }
++
++    let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
++    let inFormat = file.processingFormat
++    guard let outFormat = AVAudioFormat(
++      commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false),
++      let converter = AVAudioConverter(from: inFormat, to: outFormat)
++    else { throw BlendError.format }
++    let position = AVAudioFramePosition((max(0, startSec) * inFormat.sampleRate).rounded())
++    guard position < file.length else { return (left, right) }
++    file.framePosition = position
++
++    let chunk: AVAudioFrameCount = 16384
++    guard let inBuffer = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: chunk),
++      let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: chunk)
++    else { throw BlendError.format }
++    var inputDone = false
++    while filled < frames {
++      outBuffer.frameLength = 0
++      var error: NSError?
++      let status = converter.convert(to: outBuffer, error: &error) { _, inputStatus in
++        if inputDone {
++          inputStatus.pointee = .endOfStream
++          return nil
++        }
++        do { try file.read(into: inBuffer, frameCount: chunk) } catch { inBuffer.frameLength = 0 }
++        if inBuffer.frameLength == 0 {
++          inputDone = true
++          inputStatus.pointee = .endOfStream
++          return nil
++        }
++        inputStatus.pointee = .haveData
++        return inBuffer
++      }
++      if status == .error { throw error ?? BlendError.decode }
++      let got = Int(outBuffer.frameLength)
++      if got > 0, let data = outBuffer.floatChannelData {
++        let take = min(got, frames - filled)
++        for k in 0..<take {
++          left[filled + k] = data[0][k]
++          right[filled + k] = data[1][k]
++        }
++        filled += take
++      }
++      if got == 0 && (inputDone || status != .haveData) { break }
++    }
++    return (left, right)
++  }
++
++  /// A composition of the track from `startSec` on: the item that plays where a Blend leaves off.
++  private static func makeHandoffComposition(path: String, from startSec: Double) throws -> AVMutableComposition {
++    let asset = AVURLAsset(
++      url: URL(fileURLWithPath: path), options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
++    guard let source = asset.tracks(withMediaType: .audio).first else { throw BlendError.noAudio }
++    let start = CMTime(seconds: startSec, preferredTimescale: 48000)
++    let remaining = CMTimeSubtract(asset.duration, start)
++    guard remaining.isNumeric, remaining.seconds > 1 else { throw BlendError.tooShort }
++    let composition = AVMutableComposition()
++    // Track 1 is what the tap's audio mix names when it can't read the tracks.
++    guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: 1) else {
++      throw BlendError.noAudio
++    }
++    try track.insertTimeRange(CMTimeRange(start: start, duration: remaining), of: source, at: .zero)
++    return composition
++  }
++
++  fileprivate static func localPath(_ value: String) -> String {
++    guard value.hasPrefix("file://") else { return value }
++    return URL(string: value)?.path ?? String(value.dropFirst("file://".count))
++  }
++
++  // MARK: - Plan
++
++  fileprivate struct Plan: Decodable {
++    let outgoingId: String
++    let incomingId: String
++    let recipe: Recipe
++    let incomingLevelScale: Double
++    let files: Files
++
++    struct Recipe: Decodable {
++      let kind: String
++      let outgoingStartSec: Double
++      let outgoingEndSec: Double
++      let incomingStartSec: Double
++      let incomingEndSec: Double
++      let durationSec: Double
++      let switchAtSec: Double
++      let rateSteps: [[Double]]
++      let usesStems: Bool
++      let automation: [String: [[Double]]]
++    }
++
++    struct Files: Decodable {
++      let incoming: String
++      let outgoingVocals: String?
++      let outgoingDrums: String?
++      let incomingVocals: String?
++      let incomingDrums: String?
++
++      var all: [String] {
++        [incoming] + [outgoingVocals, outgoingDrums, incomingVocals, incomingDrums].compactMap { $0 }
++      }
++    }
++
++    var isUsable: Bool {
++      let numbers = [
++        recipe.outgoingStartSec, recipe.outgoingEndSec, recipe.incomingStartSec, recipe.incomingEndSec,
++        recipe.durationSec, incomingLevelScale,
++      ]
++      return recipe.kind != "gapless" && numbers.allSatisfy(\.isFinite) && recipe.outgoingStartSec >= 0
++        && recipe.outgoingEndSec > recipe.outgoingStartSec && recipe.incomingStartSec >= 0
++        && recipe.incomingEndSec > recipe.incomingStartSec && recipe.durationSec > 0
++        && recipe.durationSec <= BlendCore.maxOverlap && incomingLevelScale > 0
++        && !recipe.rateSteps.isEmpty && recipe.rateSteps[0].first == 0
++        && recipe.rateSteps.allSatisfy { $0.count == 2 && $0.allSatisfy(\.isFinite) && $0[1] >= 0.5 && $0[1] <= 2 }
++        && recipe.automation.values.allSatisfy { points in
++          points.allSatisfy { $0.count == 2 && $0.allSatisfy(\.isFinite) }
++        }
++    }
++  }
++
++  fileprivate struct AlignmentFiles: Decodable {
++    let original: String
++    let vocals: String
++    let drums: String
++  }
++
++  // MARK: - Automation
++
++  /// A piecewise-linear gain over time, 1 when it has no points. Read with times that never go
++  /// backwards, so it moves along its points instead of searching them.
++  private struct Curve {
++    private let times: [Double]
++    private let values: [Double]
++    private var cursor = 0
++
++    init(_ points: [[Double]]?) {
++      times = points?.map { $0[0] } ?? []
++      values = points?.map { $0[1] } ?? []
++    }
++
++    mutating func value(at time: Double) -> Double {
++      guard let first = times.first else { return 1 }
++      if time <= first { return values[0] }
++      while cursor + 1 < times.count && times[cursor + 1] <= time { cursor += 1 }
++      if cursor + 1 >= times.count { return values[times.count - 1] }
++      let t0 = times[cursor]
++      let t1 = times[cursor + 1]
++      return values[cursor] + (values[cursor + 1] - values[cursor]) * (time - t0) / (t1 - t0)
++    }
++  }
++
++  /// Where the incoming track is, in the overlap's time, at a given source time.
++  private struct StepClock {
++    private let steps: [(wall: Double, rate: Double)]
++    private var sourceAt: [Double] = []
++    private var cursor = 0
++
++    init(startSec: Double, steps: [(wall: Double, rate: Double)]) {
++      self.steps = steps
++      var source = startSec
++      for (k, step) in steps.enumerated() {
++        sourceAt.append(source)
++        if k + 1 < steps.count { source += step.rate * (steps[k + 1].wall - step.wall) }
++      }
++    }
++
++    /// Source times must not go backwards between calls.
++    mutating func wall(forSource source: Double) -> Double {
++      while cursor + 1 < steps.count && source >= sourceAt[cursor + 1] { cursor += 1 }
++      return steps[cursor].wall + (source - sourceAt[cursor]) / steps[cursor].rate
++    }
++  }
++}
 diff --git a/node_modules/react-native-nitro-player/ios/carplay/CarPlayManager.swift b/node_modules/react-native-nitro-player/ios/carplay/CarPlayManager.swift
 index 3724978..1c085c3 100644
 --- a/node_modules/react-native-nitro-player/ios/carplay/CarPlayManager.swift
@@ -3025,10 +3952,24 @@ index 6f03f10..49ee3f0 100644
    }
  
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerListener.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerListener.swift
-index 142fe1a..6fb8c23 100644
+index 142fe1a..a56bb8a 100644
 --- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerListener.swift
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerListener.swift
-@@ -51,6 +51,11 @@ extension TrackPlayerCore {
+@@ -24,11 +24,8 @@ extension TrackPlayerCore {
+       self?.playerQueue.async {
+         guard let self, let player = self.player else { return }
+         for item in player.items() {
+-          if enabled {
+-            EqualizerCore.shared.applyAudioMix(to: item)
+-          } else {
+-            item.audioMix = nil
+-          }
++          // Off clears the tap too, unless Blend still needs it
++          EqualizerCore.shared.applyAudioMix(to: item)
+         }
+         NitroPlayerLogger.log("TrackPlayerCore",
+           "🎛️ EQ toggled \(enabled ? "ON" : "OFF") — updated \(player.items().count) items for pipeline consistency")
+@@ -51,6 +48,11 @@ extension TrackPlayerCore {
      // Set action at item end to advance for gapless playback
      player.actionAtItemEnd = .advance
  
@@ -3040,7 +3981,7 @@ index 142fe1a..6fb8c23 100644
      // Configure for high-quality audio playback with minimal latency
      if #available(iOS 15.0, *) {
        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-@@ -119,14 +124,17 @@ extension TrackPlayerCore {
+@@ -119,14 +121,17 @@ extension TrackPlayerCore {
      // already resumed re-arms recovery with no further `.playing` transition to clear it,
      // which would leave stall waiting on (no gapless) for the rest of the session. Time is
      // advancing here, so playback is real.
@@ -3060,7 +4001,7 @@ index 142fe1a..6fb8c23 100644
      let duration = (rawDuration > 0 && !rawDuration.isNaN && !rawDuration.isInfinite) ? rawDuration : 0.0
  
      // Remember the position so we can resume here if the item has to be recreated.
-@@ -162,6 +170,8 @@ extension TrackPlayerCore {
+@@ -162,6 +167,8 @@ extension TrackPlayerCore {
          if player.status == .readyToPlay { self.emitStateChange() }
          else if player.status == .failed {
            NitroPlayerLogger.log("TrackPlayerCore", "❌ Player failed — \(player.error.map { "\($0)" } ?? "no error")")
@@ -3069,7 +4010,7 @@ index 142fe1a..6fb8c23 100644
            if !self.scheduleFailedPlayerReplacement() {
              self.notifyPlaybackStateChange(.stopped, .error)
            }
-@@ -177,7 +187,7 @@ extension TrackPlayerCore {
+@@ -177,7 +184,7 @@ extension TrackPlayerCore {
            // safe to disable stall waiting for gapless inter-track transitions — doing it
            // at readyToPlay (header parsed, nothing buffered) starts playback on an empty
            // buffer, which stalls immediately.
@@ -3078,7 +4019,7 @@ index 142fe1a..6fb8c23 100644
          } else if player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
            self.intendedToPlay, !self.isCasting, let item = player.currentItem {
            // Waiting with stall waiting on (preroll, or after a stall) posts no stall
-@@ -197,11 +207,12 @@ extension TrackPlayerCore {
+@@ -197,11 +204,12 @@ extension TrackPlayerCore {
      playerQueue.async { [weak self] in self?.playerItemDidPlayToEndTimeInternal(notification) }
    }
  
@@ -3092,16 +4033,16 @@ index 142fe1a..6fb8c23 100644
  
      // A track removed from the playlist is finishing: it must play once, never loop.
      let finishedWasRemoved =
-@@ -211,7 +222,7 @@ extension TrackPlayerCore {
+@@ -211,7 +219,7 @@ extension TrackPlayerCore {
      if currentRepeatMode == .track && !finishedWasRemoved {
        if player?.currentItem == nil || player?.currentItem === finishedItem {
          NitroPlayerLogger.log("TrackPlayerCore", "🔁 TRACK repeat — no queued copy, seeking to zero")
 -        player?.seek(to: .zero)
-+        if !seekStream(to: 0) { player?.seek(to: .zero) }
++        if !seekBlendHandoff(to: 0), !seekStream(to: 0) { player?.seek(to: .zero) }
          player?.rate = Float(currentPlaybackSpeed)
        }
        return  // do not remove temp tracks, do not notify track change (same track looping)
-@@ -232,6 +243,13 @@ extension TrackPlayerCore {
+@@ -232,6 +240,13 @@ extension TrackPlayerCore {
        }
      }
  
@@ -3115,7 +4056,7 @@ index 142fe1a..6fb8c23 100644
      // 3. Normal advance via actionAtItemEnd = .advance
      if let player = player {
        NitroPlayerLogger.log("TrackPlayerCore", "📋 Remaining items in queue: \(player.items().count)")
-@@ -240,12 +258,22 @@ extension TrackPlayerCore {
+@@ -240,12 +255,22 @@ extension TrackPlayerCore {
    }
  
    @objc func playerItemFailedToPlayToEndTime(_ notification: Notification) {
@@ -3140,7 +4081,7 @@ index 142fe1a..6fb8c23 100644
      }
    }
  
-@@ -264,8 +292,8 @@ extension TrackPlayerCore {
+@@ -264,8 +289,8 @@ extension TrackPlayerCore {
      playerQueue.async { [weak self] in
        guard let self, let player = self.player, let currentItem = player.currentItem else { return }
        guard (notification.object as? AVPlayerItem) === currentItem else { return }
@@ -3151,7 +4092,7 @@ index 142fe1a..6fb8c23 100644
        NitroPlayerLogger.log("TrackPlayerCore", "🎯 Time jumped (seek detected) - position: \(Int(position))s")
        // Every seek lands here, including while waiting with time frozen (when the periodic
        // observer doesn't update it), so a stall recovery resumes at the seek target rather
-@@ -325,6 +353,32 @@ extension TrackPlayerCore {
+@@ -325,6 +350,32 @@ extension TrackPlayerCore {
      }
    }
  
@@ -3184,7 +4125,7 @@ index 142fe1a..6fb8c23 100644
    /// Clears stall-recovery state once playback is actually flowing: disables stall waiting
    /// for gapless inter-track transitions and drops the recovery flag. Must be called on
    /// `playerQueue`.
-@@ -364,6 +418,7 @@ extension TrackPlayerCore {
+@@ -364,6 +415,7 @@ extension TrackPlayerCore {
        guard self.stallWatchdogRecoveries < Constants.maxFailedItemRetries else {
          NitroPlayerLogger.log("TrackPlayerCore",
            "❌ No buffer progress after \(self.stallWatchdogRecoveries) recreations — giving up")
@@ -3192,7 +4133,7 @@ index 142fe1a..6fb8c23 100644
          self.stallWatchdogRecoveries = 0
          self.isRecoveringFromStall = false
          self.intendedToPlay = false
-@@ -374,6 +429,8 @@ extension TrackPlayerCore {
+@@ -374,6 +426,8 @@ extension TrackPlayerCore {
          return
        }
        self.stallWatchdogRecoveries += 1
@@ -3201,15 +4142,16 @@ index 142fe1a..6fb8c23 100644
        NitroPlayerLogger.log("TrackPlayerCore",
          "⏱️ No buffer progress for \(Int(Constants.stallWatchdogDelay))s — recreating item")
        self.recoverFailedItem(item, countsAgainstRetryBudget: false)
-@@ -393,6 +450,7 @@ extension TrackPlayerCore {
+@@ -393,6 +447,8 @@ extension TrackPlayerCore {
    }
  
    func currentItemDidChange() {
 +    LevelBoost.shared.play(trackId: player?.currentItem?.trackId)
++    BlendCore.shared.play(trackId: player?.currentItem?.trackId)
      // Clear old item observers
      currentItemObservers.removeAll()
  
-@@ -402,12 +460,28 @@ extension TrackPlayerCore {
+@@ -402,12 +458,28 @@ extension TrackPlayerCore {
      // A recovery replace (recoverFailedItem) swaps the current item in place for the
      // SAME track. It must not look like a track change: don't emit onChangeTrack and
      // don't reset per-track state that recovery still depends on.
@@ -3239,7 +4181,7 @@ index 142fe1a..6fb8c23 100644
        // Genuine new track — reset per-track state.
        // Resume position is per-track; recovery captured what it needs before the swap.
        lastKnownPosition = 0
-@@ -418,10 +492,16 @@ extension TrackPlayerCore {
+@@ -418,10 +490,16 @@ extension TrackPlayerCore {
        stallWatchdogRecoveries = 0
      }
  
@@ -3256,7 +4198,7 @@ index 142fe1a..6fb8c23 100644
        // Queue exhausted — handle PLAYLIST repeat
        if currentRepeatMode == .playlist && !currentTracks.isEmpty, let player = self.player {
          NitroPlayerLogger.log("TrackPlayerCore", "🔁 PLAYLIST repeat — rebuilding original queue and restarting")
-@@ -429,7 +509,7 @@ extension TrackPlayerCore {
+@@ -429,7 +507,7 @@ extension TrackPlayerCore {
          upNextQueue.removeAll()
          currentTemporaryType = .none
  
@@ -3265,7 +4207,7 @@ index 142fe1a..6fb8c23 100644
          let allItems = windowed.compactMap { createGaplessPlayerItem(for: $0, isPreload: false) }
          var lastItem: AVPlayerItem? = nil
          for item in allItems {
-@@ -633,6 +713,9 @@ extension TrackPlayerCore {
+@@ -633,6 +711,9 @@ extension TrackPlayerCore {
          } else if item.status == .failed {
            NitroPlayerLogger.log("TrackPlayerCore",
              "❌ Item failed — \(item.error?.localizedDescription ?? "unknown error")")
@@ -3275,7 +4217,7 @@ index 142fe1a..6fb8c23 100644
            self?.recoverFailedItem(item)
          }
        }
-@@ -726,7 +809,8 @@ extension TrackPlayerCore {
+@@ -726,7 +807,8 @@ extension TrackPlayerCore {
    }
  
    func emitStateChange(reason: Reason? = nil) {
@@ -3286,7 +4228,7 @@ index 142fe1a..6fb8c23 100644
      if player.timeControlStatus == .playing {
        state = .playing
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerPlayback.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerPlayback.swift
-index d45e7b0..71a147e 100644
+index d45e7b0..dcca3d7 100644
 --- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerPlayback.swift
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerPlayback.swift
 @@ -74,7 +74,7 @@ extension TrackPlayerCore {
@@ -3325,15 +4267,18 @@ index d45e7b0..71a147e 100644
      if let player = self.player {
        NitroPlayerLogger.log("TrackPlayerCore", "▶️ Player status: \(player.status.rawValue)")
        if let currentItem = player.currentItem {
-@@ -240,6 +247,7 @@ extension TrackPlayerCore {
+@@ -240,6 +247,10 @@ extension TrackPlayerCore {
  
    func seekInternal(position: Double) {
      guard let player = self.player else { return }
++    // A seek leaves any Blend behind; the app arms the next one from the new position.
++    BlendCore.shared.cancel(restoreQueue: true)
++    if seekBlendHandoff(to: position) { return }
 +    if seekStream(to: position) { return }
      // Seeking a loading item makes AVFoundation wait on the media server for its duration; a slow
      // stream runs that wait out and iOS kills the server, failing every player. Seek once ready.
      if let item = player.currentItem, item.status != .readyToPlay {
-@@ -264,6 +272,25 @@ extension TrackPlayerCore {
+@@ -264,7 +275,27 @@ extension TrackPlayerCore {
      }
    }
  
@@ -3357,9 +4302,11 @@ index d45e7b0..71a147e 100644
 +  }
 +
    func skipToNextInternal() {
++    BlendCore.shared.cancel(restoreQueue: true)
      guard let queuePlayer = self.player else { return }
  
-@@ -303,6 +330,8 @@ extension TrackPlayerCore {
+     // Lazy-load: AVQueuePlayer is empty because updatePlayerQueue deferred population.
+@@ -303,6 +334,8 @@ extension TrackPlayerCore {
      if queuePlayer.items().count > 1 {
        selfInitiatedItemChange = true
        queuePlayer.advanceToNextItem()
@@ -3368,8 +4315,11 @@ index d45e7b0..71a147e 100644
      } else if currentRepeatMode == .playlist, !currentTracks.isEmpty {
        // Manual skip at the last track wraps, matching natural-end behavior
        _ = skipToIndexInternal(index: 0)
-@@ -329,8 +358,8 @@ extension TrackPlayerCore {
+@@ -327,10 +360,11 @@ extension TrackPlayerCore {
+   }
+ 
    func skipToPreviousInternal() {
++    BlendCore.shared.cancel(restoreQueue: true)
      guard let queuePlayer = self.player else { return }
  
 -    let currentTime = queuePlayer.currentTime()
@@ -3379,8 +4329,16 @@ index d45e7b0..71a147e 100644
        && canRestartCurrentItem(queuePlayer)
      {
        // If more than threshold seconds in, restart current track. Through seekInternal so the
+@@ -370,6 +404,7 @@ extension TrackPlayerCore {
+   }
+ 
+   func playSongInternal(songId: String, fromPlaylist: String?) {
++    BlendCore.shared.cancel(restoreQueue: true)
+     // Clear temporary tracks when directly playing a song
+     self.playNextStack.removeAll()
+     self.upNextQueue.removeAll()
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueue.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueue.swift
-index b0121f4..f1f6c4e 100644
+index b0121f4..ba462d8 100644
 --- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueue.swift
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueue.swift
 @@ -71,7 +71,7 @@ extension TrackPlayerCore {
@@ -3418,17 +4376,25 @@ index b0121f4..f1f6c4e 100644
    func getActualQueueInternal() -> [TrackItem] {
      var queue: [TrackItem] = []
      queue.reserveCapacity(currentTracks.count + playNextStack.count + upNextQueue.count)
-@@ -205,7 +224,7 @@ extension TrackPlayerCore {
+@@ -179,6 +198,7 @@ extension TrackPlayerCore {
+ 
+   @discardableResult
+   func skipToIndexInternal(index: Int) -> Bool {
++    BlendCore.shared.cancel(restoreQueue: true)
+     let actualQueue = getActualQueueInternal()
+     guard index >= 0 && index < actualQueue.count else { return false }
+ 
+@@ -205,7 +225,7 @@ extension TrackPlayerCore {
  
      // Case 2: Target is current - seek to beginning
      if index == currentPos {
 -      player?.seek(to: .zero)
-+      if !seekStream(to: 0) { player?.seek(to: .zero) }
++      if !seekBlendHandoff(to: 0), !seekStream(to: 0) { player?.seek(to: .zero) }
        return true
      }
  
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueueBuild.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueueBuild.swift
-index a2d1e0e..77af8d1 100644
+index a2d1e0e..9018c0d 100644
 --- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueueBuild.swift
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerQueueBuild.swift
 @@ -10,6 +10,12 @@ import AVFoundation
@@ -3444,7 +4410,15 @@ index a2d1e0e..77af8d1 100644
  
    /// Cancels an item's outstanding asset loading before it is released.
    ///
-@@ -108,8 +114,7 @@ extension TrackPlayerCore {
+@@ -51,6 +57,7 @@ extension TrackPlayerCore {
+   }
+ 
+   func updatePlayerQueue(tracks: [TrackItem]) {
++    BlendCore.shared.cancel(restoreQueue: false)
+     replacePlayerIfFailed(restoringQueue: false)
+     // While casting, mirror the new queue to the Cast device instead of building
+     // the local AVQueuePlayer (which would start local audio).
+@@ -108,8 +115,7 @@ extension TrackPlayerCore {
      NitroPlayerLogger.log("TrackPlayerCore", "🔄 Removing \(existingPlayer.items().count) old items from player")
      removeAllItemsCancellingLoads(existingPlayer)
  
@@ -3454,7 +4428,7 @@ index a2d1e0e..77af8d1 100644
      let isLazyLoad = tracks.first.map {
        $0.url.isEmpty && !DownloadManagerCore.shared.isTrackDownloaded(trackId: $0.id)
      } ?? false
-@@ -119,7 +124,7 @@ extension TrackPlayerCore {
+@@ -119,7 +125,7 @@ extension TrackPlayerCore {
      }
  
      // Only materialize a window of items — the rest are added as playback advances.
@@ -3463,7 +4437,15 @@ index a2d1e0e..77af8d1 100644
      let items = windowed.enumerated().compactMap { (index, track) -> AVPlayerItem? in
        let isPreload = index < Constants.gaplessPreloadCount
        return createGaplessPlayerItem(for: track, isPreload: isPreload)
-@@ -243,7 +248,7 @@ extension TrackPlayerCore {
+@@ -185,6 +191,7 @@ extension TrackPlayerCore {
+   /// and resumes playback only if the player was already playing (preserves paused state).
+   @discardableResult
+   func rebuildQueueFromPlaylistIndex(index: Int, emitChange: Bool = true) -> Bool {
++    BlendCore.shared.cancel(restoreQueue: false)
+     // A real jump supersedes any in-progress backend transfer.
+     if emitChange { backendTransferTargetId = nil }
+     guard index >= 0 && index < self.currentTracks.count else {
+@@ -243,7 +250,7 @@ extension TrackPlayerCore {
      }
  
      let windowEnd = min(index + 1 + Constants.queueWindowSize, fullPlaylist.count)
@@ -3472,7 +4454,17 @@ index a2d1e0e..77af8d1 100644
      NitroPlayerLogger.log("TrackPlayerCore", "   🔄 Creating gapless queue with \(tracksToPlay.count) tracks starting from index \(index)")
  
      let items = tracksToPlay.enumerated().compactMap { (offset, track) -> AVPlayerItem? in
-@@ -378,6 +383,8 @@ extension TrackPlayerCore {
+@@ -302,6 +309,9 @@ extension TrackPlayerCore {
+     }
+ 
+     guard let player = self.player else { return }
++    // Whatever this leaves behind the playing item must still be a Blend's handoff item, or the
++    // Blend is dropped.
++    defer { BlendCore.shared.queueDidChange() }
+ 
+     let currentItem = player.currentItem
+ 
+@@ -378,6 +388,8 @@ extension TrackPlayerCore {
        newQueueTracks.removeSubrange(Constants.queueWindowSize...)
      }
  
@@ -3481,7 +4473,7 @@ index a2d1e0e..77af8d1 100644
      // Collect existing upcoming AVPlayerItems
      let upcomingItems: [AVPlayerItem]
      if let ci = currentItem, let ciIndex = playingItems.firstIndex(of: ci) {
-@@ -504,7 +511,11 @@ extension TrackPlayerCore {
+@@ -504,7 +516,11 @@ extension TrackPlayerCore {
  
    /// Builds AVURLAsset options, attaching custom HTTP headers for remote (non-local) tracks.
    private func assetOptions(for track: TrackItem, isLocal: Bool) -> [String: Any] {
@@ -3494,7 +4486,7 @@ index a2d1e0e..77af8d1 100644
      if !isLocal, let headers = httpHeaders(for: track) {
        // AVURLAssetHTTPHeaderFieldsKey is the de-facto mechanism for per-asset request
        // headers (also used by react-native-track-player). Applies to non-DRM HTTP(S).
-@@ -515,10 +526,13 @@ extension TrackPlayerCore {
+@@ -515,10 +531,13 @@ extension TrackPlayerCore {
  
    /// Builds the AVURLAsset for a track URL. Cleartext-`http` remote URLs are routed through
    /// `redirectResolver` so AVFoundation follows http→https redirects it would otherwise drop
@@ -3510,7 +4502,7 @@ index a2d1e0e..77af8d1 100644
        return AVURLAsset(url: url, options: options)
      }
      redirectResolver.registerHeaders(httpHeaders(for: track), for: wrappedURL)
-@@ -573,8 +587,9 @@ extension TrackPlayerCore {
+@@ -573,8 +592,9 @@ extension TrackPlayerCore {
  
      let item = AVPlayerItem(asset: asset)
  
@@ -3522,7 +4514,7 @@ index a2d1e0e..77af8d1 100644
  
      item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
      item.trackId = track.id
-@@ -587,11 +602,6 @@ extension TrackPlayerCore {
+@@ -587,11 +607,6 @@ extension TrackPlayerCore {
      // stops JS timers). Asset warm-up still happens in preloadUpcomingTracks, which only
      // publishes assets into `preloadedAssets` once every key has finished loading, so a
      // reused preloaded asset has nothing in flight either.
@@ -3692,10 +4684,10 @@ index 3bc5794..8df0df5 100644
          self.isInterrupted = false
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerStreamOffset.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerStreamOffset.swift
 new file mode 100644
-index 0000000..cc462cd
+index 0000000..e068bc6
 --- /dev/null
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerStreamOffset.swift
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,235 @@
 +//
 +//  TrackPlayerStreamOffset.swift
 +//  NitroPlayer
@@ -3756,6 +4748,8 @@ index 0000000..cc462cd
 +  /// The length to report for `item`. A converted stream reads as live, and its own length runs
 +  /// from where it restarted, so it reports its track's. NaN while unknown.
 +  func trackDurationSeconds(of item: AVPlayerItem) -> Double {
++    // A Blend's handoff item holds only the end of its track, from `streamOffset` on.
++    if item.isBlendHandoff { return item.readyDurationSeconds + item.streamOffset }
 +    if let track = getCurrentTrack(), track.id == item.trackId, track.duration > 0,
 +      seeksByTimeOffset(track)
 +    {
@@ -3929,11 +4923,32 @@ index 0000000..cc462cd
 +    }
 +  }
 +}
+diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerTempQueue.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerTempQueue.swift
+index 4e2e4fe..ff79518 100644
+--- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerTempQueue.swift
++++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerTempQueue.swift
+@@ -13,6 +13,7 @@ extension TrackPlayerCore {
+   }
+ 
+   func loadPlaylistOnQueue(playlistId: String, startIndex: Int? = nil) {
++    BlendCore.shared.cancel(restoreQueue: true)
+     self.playNextStack.removeAll()
+     self.upNextQueue.removeAll()
+     self.currentTemporaryType = .none
 diff --git a/node_modules/react-native-nitro-player/ios/core/TrackPlayerUrlLoader.swift b/node_modules/react-native-nitro-player/ios/core/TrackPlayerUrlLoader.swift
-index 354a730..51a08bd 100644
+index 354a730..e3a3fcc 100644
 --- a/node_modules/react-native-nitro-player/ios/core/TrackPlayerUrlLoader.swift
 +++ b/node_modules/react-native-nitro-player/ios/core/TrackPlayerUrlLoader.swift
-@@ -49,10 +49,9 @@ extension TrackPlayerCore {
+@@ -30,6 +30,8 @@ extension TrackPlayerCore {
+ 
+   func updateTracksInternal(tracks: [TrackItem]) {
+     NitroPlayerLogger.log("TrackPlayerCore", "🔄 updateTracks: \(tracks.count) updates")
++    // The incoming track's queued item is about to be rebuilt: a Blend into it can't stand.
++    BlendCore.shared.tracksUpdated(Set(tracks.map { $0.id }))
+ 
+     let currentTrack = self.getCurrentTrack()
+     let currentTrackId = currentTrack?.id
+@@ -49,10 +51,9 @@ extension TrackPlayerCore {
      let applicableTracks = tracks.filter { track in
        switch true {
        case track.url.isEmpty:
@@ -3947,7 +4962,7 @@ index 354a730..51a08bd 100644
        case track.id == currentTrackId && (currentTrackIsEmpty || currentItemFailed):
          return true
        case track.id == currentTrackId && track.url == currentTrack?.url:
-@@ -109,8 +108,12 @@ extension TrackPlayerCore {
+@@ -109,8 +110,12 @@ extension TrackPlayerCore {
        let update = safeTracks.first(where: { $0.id == currentTrackId }), !update.url.isEmpty {
        NitroPlayerLogger.log("TrackPlayerCore",
          "🔄 Replacing current AVPlayerItem for track with resolved URL: \(update.id)")
@@ -3960,7 +4975,7 @@ index 354a730..51a08bd 100644
          player.replaceCurrentItem(with: newItem)
          // A play() made while the URL was missing found no item, and AVPlayer dropped its rate
          if self.intendedToPlay, !self.isInterrupted, player.rate == 0 {
-@@ -169,13 +172,33 @@ extension TrackPlayerCore {
+@@ -169,13 +174,33 @@ extension TrackPlayerCore {
          NitroPlayerLogger.log("TrackPlayerCore",
            "🔄 No current item — full queue rebuild from currentTrackIndex \(self.currentTrackIndex)")
          self.removeAllItemsCancellingLoads(player)
@@ -3996,7 +5011,7 @@ index 354a730..51a08bd 100644
              player.insert(newItem, after: lastItem)
              lastItem = newItem
 diff --git a/node_modules/react-native-nitro-player/ios/equalizer/EqualizerCore.swift b/node_modules/react-native-nitro-player/ios/equalizer/EqualizerCore.swift
-index c5591bc..ce45524 100644
+index c5591bc..73d0d22 100644
 --- a/node_modules/react-native-nitro-player/ios/equalizer/EqualizerCore.swift
 +++ b/node_modules/react-native-nitro-player/ios/equalizer/EqualizerCore.swift
 @@ -92,79 +92,47 @@ class EqualizerCore {
@@ -4017,7 +5032,7 @@ index c5591bc..ce45524 100644
 -  /// No-ops when the equalizer is disabled so that AVPlayerItems remain tap-free,
 -  /// keeping the audio pipeline configuration identical across all queued items
 -  /// and allowing AVQueuePlayer to perform seamless gapless transitions.
-+  /// Applies the equalizer's tap to the item, or clears it while the equalizer is off.
++  /// Applies the tap to the item, or clears it while neither the equalizer nor Blend uses it.
    ///
 -  /// When the asset's "tracks" key is already loaded (e.g. from preloading),
 -  /// the mix is applied **synchronously** so the item enters AVQueuePlayer with
@@ -4029,7 +5044,7 @@ index c5591bc..ce45524 100644
 +  /// tracks, as a mix set on an item already queued rebuilds the pipeline.
    func applyAudioMix(to playerItem: AVPlayerItem) {
 -    guard isEqualizerEnabled else {
-+    guard isEqualizerEnabled, let sharedTap else {
++    guard isEqualizerEnabled || BlendCore.shared.enabled, let sharedTap else {
        // Ensure no stale tap remains from a previous enable/disable cycle
        if playerItem.audioMix != nil {
          playerItem.audioMix = nil
@@ -4130,11 +5145,12 @@ index c5591bc..ce45524 100644
  
    // Biquad filter states for 10 bands
    // Each band needs 4 delay elements per channel (x[n-1], x[n-2], y[n-1], y[n-2])
-@@ -591,11 +554,14 @@ private func tapPrepareCallback(
+@@ -591,11 +554,15 @@ private func tapPrepareCallback(
    context.channelCount = Int(processingFormat.pointee.mChannelsPerFrame)
    context.updateCoefficients()
    context.resetFilterStates()
 +  context.boost.prepare(maxFrames: Int(maxFrames), sampleRate: processingFormat.pointee.mSampleRate)
++  BlendCore.shared.tapPrepared(processingFormat.pointee)
  
      NitroPlayerLogger.log("EqualizerCore", "🎛️ Tap prepared - sampleRate: \(context.sampleRate), channels: \(context.channelCount)")
  }
@@ -4145,7 +5161,7 @@ index c5591bc..ce45524 100644
    NitroPlayerLogger.log("EqualizerCore", "🎛️ Tap unprepared")
  }
  
-@@ -612,12 +578,13 @@ private func tapProcessCallback(
+@@ -612,12 +579,13 @@ private func tapProcessCallback(
  
    // Get source audio
    var sourceFlags = MTAudioProcessingTapFlags()
@@ -4160,12 +5176,14 @@ index c5591bc..ce45524 100644
      numberFramesOut
    )
  
-@@ -626,6 +593,13 @@ private func tapProcessCallback(
+@@ -626,6 +594,15 @@ private func tapProcessCallback(
      return
    }
  
 +  // A turned-up track goes through the limiter after the equalizer.
 +  let bufferList = UnsafeMutableAudioBufferListPointer(bufferListInOut)
++  // A Blend's window is mixed in first: the equalizer and the boost act on what plays.
++  BlendCore.shared.process(bufferList, frames: Int(numberFramesOut.pointee), sourceRange: sourceRange)
 +  defer {
 +    context.boost.process(
 +      bufferList, frames: Int(numberFramesOut.pointee), sourceStart: sourceRange.start.seconds)
@@ -4174,7 +5192,7 @@ index c5591bc..ce45524 100644
    // Check if equalizer is enabled
    guard let eqCore = context.eqCore, eqCore.isEqualizerEnabled else {
      // Bypass - audio is already in bufferListInOut
-@@ -638,8 +612,6 @@ private func tapProcessCallback(
+@@ -638,8 +615,6 @@ private func tapProcessCallback(
    }
  
    // Process each buffer (channel)
@@ -4183,7 +5201,7 @@ index c5591bc..ce45524 100644
    for bufferIndex in 0..<bufferList.count {
      guard let data = bufferList[bufferIndex].mData else { continue }
  
-@@ -697,3 +669,175 @@ private func tapProcessCallback(
+@@ -697,3 +672,175 @@ private func tapProcessCallback(
      }
    }
  }
@@ -4497,7 +5515,7 @@ index b5334d6..fc113d4 100644
          DispatchQueue.main.async { completion(nil) }
          return
 diff --git a/node_modules/react-native-nitro-player/lib/mock.js b/node_modules/react-native-nitro-player/lib/mock.js
-index 25df551..5dffd62 100644
+index 25df551..19de0da 100644
 --- a/node_modules/react-native-nitro-player/lib/mock.js
 +++ b/node_modules/react-native-nitro-player/lib/mock.js
 @@ -77,6 +77,7 @@ export const TrackPlayer = {
@@ -4508,16 +5526,20 @@ index 25df551..5dffd62 100644
      setRepeatMode: resolved(undefined),
      getRepeatMode: returns('off'),
      configure: resolved(undefined),
-@@ -91,6 +92,7 @@ export const TrackPlayer = {
+@@ -91,6 +92,11 @@ export const TrackPlayer = {
      setNotificationButtonState: noop(),
      onNotificationButtonPress: noop(),
      setVolume: resolved(undefined),
 +    setTrackBoosts: resolved(undefined),
++    setBlendEnabled: resolved(undefined),
++    armBlend: resolved(false),
++    cancelBlend: resolved(undefined),
++    measureBlendAlignment: resolved(0),
      updateTracks: resolved(undefined),
      getTracksById: resolvedEmpty(),
      getTracksNeedingUrls: resolvedEmpty(),
 diff --git a/node_modules/react-native-nitro-player/lib/specs/TrackPlayer.nitro.d.ts b/node_modules/react-native-nitro-player/lib/specs/TrackPlayer.nitro.d.ts
-index d2c0878..4f18881 100644
+index d2c0878..bc4025f 100644
 --- a/node_modules/react-native-nitro-player/lib/specs/TrackPlayer.nitro.d.ts
 +++ b/node_modules/react-native-nitro-player/lib/specs/TrackPlayer.nitro.d.ts
 @@ -39,6 +39,11 @@ export interface TrackPlayer extends HybridObject<{
@@ -4532,7 +5554,7 @@ index d2c0878..4f18881 100644
      setRepeatMode(mode: RepeatMode): Promise<void>;
      getRepeatMode(): RepeatMode;
      configure(config: PlayerConfig): Promise<void>;
-@@ -76,6 +81,11 @@ export interface TrackPlayer extends HybridObject<{
+@@ -76,6 +81,27 @@ export interface TrackPlayer extends HybridObject<{
       */
      onNotificationButtonPress(callback: (buttonId: string, track: TrackItem, event: NotificationButtonEvent) => void): void;
      setVolume(volume: number): Promise<void>;
@@ -4541,11 +5563,27 @@ index d2c0878..4f18881 100644
 +     * plays at 1. Replaces the last set.
 +     */
 +    setTrackBoosts(boosts: Record<string, number>): Promise<void>;
++    /** iOS only. Lets the audio tap mix a prepared transition. Off by default; a no-op on Android. */
++    setBlendEnabled(enabled: boolean): Promise<void>;
++    /**
++     * iOS only. Pre-renders a transition from the current track into the next queued one.
++     * `planJson` is `{ outgoingId, incomingId, recipe, incomingLevelScale, files }`; file values are
++     * local paths. Resolves true once armed, false when the plan cannot be armed (also always on
++     * Android).
++     */
++    armBlend(planJson: string): Promise<boolean>;
++    /** iOS only. Drops any armed or rendered transition and restores the plain next item. */
++    cancelBlend(): Promise<void>;
++    /**
++     * iOS only. `filesJson` is `{ original, vocals, drums }` local paths. Resolves the lag, in
++     * frames, between the original and vocals + drums; -1 on Android.
++     */
++    measureBlendAlignment(filesJson: string): Promise<number>;
      /**
       * Update entire track objects across all playlists
       * Matches by track.id and updates all properties (url, artwork, title, etc.)
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp b/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
-index 7ea1657..910960b 100644
+index 7ea1657..1c7f574 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.cpp
 @@ -103,6 +103,7 @@ namespace margelo::nitro::nitroplayer { struct NotificationButtonEvent; }
@@ -4579,7 +5617,7 @@ index 7ea1657..910960b 100644
    std::shared_ptr<Promise<void>> JHybridTrackPlayerSpec::setRepeatMode(RepeatMode mode) {
      static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>(jni::alias_ref<JRepeatMode> /* mode */)>("setRepeatMode");
      auto __result = method(_javaPart, JRepeatMode::fromCpp(mode));
-@@ -407,6 +424,27 @@ namespace margelo::nitro::nitroplayer {
+@@ -407,6 +424,89 @@ namespace margelo::nitro::nitroplayer {
        return __promise;
      }();
    }
@@ -4604,11 +5642,73 @@ index 7ea1657..910960b 100644
 +      return __promise;
 +    }();
 +  }
++  std::shared_ptr<Promise<void>> JHybridTrackPlayerSpec::setBlendEnabled(bool enabled) {
++    static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>(jboolean /* enabled */)>("setBlendEnabled");
++    auto __result = method(_javaPart, enabled);
++    return [&]() {
++      auto __promise = Promise<void>::create();
++      __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& /* unit */) {
++        __promise->resolve();
++      });
++      __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++        jni::JniException __jniError(__throwable);
++        __promise->reject(std::make_exception_ptr(__jniError));
++      });
++      return __promise;
++    }();
++  }
++  std::shared_ptr<Promise<bool>> JHybridTrackPlayerSpec::armBlend(const std::string& planJson) {
++    static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>(jni::alias_ref<jni::JString> /* planJson */)>("armBlend");
++    auto __result = method(_javaPart, jni::make_jstring(planJson));
++    return [&]() {
++      auto __promise = Promise<bool>::create();
++      __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& __boxedResult) {
++        auto __result = jni::static_ref_cast<jni::JBoolean>(__boxedResult);
++        __promise->resolve(static_cast<bool>(__result->value()));
++      });
++      __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++        jni::JniException __jniError(__throwable);
++        __promise->reject(std::make_exception_ptr(__jniError));
++      });
++      return __promise;
++    }();
++  }
++  std::shared_ptr<Promise<void>> JHybridTrackPlayerSpec::cancelBlend() {
++    static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>()>("cancelBlend");
++    auto __result = method(_javaPart);
++    return [&]() {
++      auto __promise = Promise<void>::create();
++      __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& /* unit */) {
++        __promise->resolve();
++      });
++      __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++        jni::JniException __jniError(__throwable);
++        __promise->reject(std::make_exception_ptr(__jniError));
++      });
++      return __promise;
++    }();
++  }
++  std::shared_ptr<Promise<double>> JHybridTrackPlayerSpec::measureBlendAlignment(const std::string& filesJson) {
++    static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>(jni::alias_ref<jni::JString> /* filesJson */)>("measureBlendAlignment");
++    auto __result = method(_javaPart, jni::make_jstring(filesJson));
++    return [&]() {
++      auto __promise = Promise<double>::create();
++      __result->cthis()->addOnResolvedListener([=](const jni::alias_ref<jni::JObject>& __boxedResult) {
++        auto __result = jni::static_ref_cast<jni::JDouble>(__boxedResult);
++        __promise->resolve(__result->value());
++      });
++      __result->cthis()->addOnRejectedListener([=](const jni::alias_ref<jni::JThrowable>& __throwable) {
++        jni::JniException __jniError(__throwable);
++        __promise->reject(std::make_exception_ptr(__jniError));
++      });
++      return __promise;
++    }();
++  }
    std::shared_ptr<Promise<void>> JHybridTrackPlayerSpec::updateTracks(const std::vector<TrackItem>& tracks) {
      static const auto method = _javaPart->javaClassStatic()->getMethod<jni::local_ref<JPromise::javaobject>(jni::alias_ref<jni::JArrayClass<JTrackItem>> /* tracks */)>("updateTracks");
      auto __result = method(_javaPart, [&](auto&& __input) {
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp b/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
-index 5b21692..d57ae86 100644
+index 5b21692..2a7dc01 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/android/c++/JHybridTrackPlayerSpec.hpp
 @@ -65,6 +65,7 @@ namespace margelo::nitro::nitroplayer {
@@ -4619,16 +5719,20 @@ index 5b21692..d57ae86 100644
      std::shared_ptr<Promise<void>> setRepeatMode(RepeatMode mode) override;
      RepeatMode getRepeatMode() override;
      std::shared_ptr<Promise<void>> configure(const PlayerConfig& config) override;
-@@ -79,6 +80,7 @@ namespace margelo::nitro::nitroplayer {
+@@ -79,6 +80,11 @@ namespace margelo::nitro::nitroplayer {
      void setNotificationButtonState(const NotificationButtonState& state) override;
      void onNotificationButtonPress(const std::function<void(const std::string& /* buttonId */, const TrackItem& /* track */, const NotificationButtonEvent& /* event */)>& callback) override;
      std::shared_ptr<Promise<void>> setVolume(double volume) override;
 +    std::shared_ptr<Promise<void>> setTrackBoosts(const std::unordered_map<std::string, double>& boosts) override;
++    std::shared_ptr<Promise<void>> setBlendEnabled(bool enabled) override;
++    std::shared_ptr<Promise<bool>> armBlend(const std::string& planJson) override;
++    std::shared_ptr<Promise<void>> cancelBlend() override;
++    std::shared_ptr<Promise<double>> measureBlendAlignment(const std::string& filesJson) override;
      std::shared_ptr<Promise<void>> updateTracks(const std::vector<TrackItem>& tracks) override;
      std::shared_ptr<Promise<std::vector<TrackItem>>> getTracksById(const std::vector<std::string>& trackIds) override;
      std::shared_ptr<Promise<std::vector<TrackItem>>> getTracksNeedingUrls() override;
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/android/kotlin/com/margelo/nitro/nitroplayer/HybridTrackPlayerSpec.kt b/node_modules/react-native-nitro-player/nitrogen/generated/android/kotlin/com/margelo/nitro/nitroplayer/HybridTrackPlayerSpec.kt
-index 608d410..0e1ed54 100644
+index 608d410..1bb54de 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/android/kotlin/com/margelo/nitro/nitroplayer/HybridTrackPlayerSpec.kt
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/android/kotlin/com/margelo/nitro/nitroplayer/HybridTrackPlayerSpec.kt
 @@ -73,6 +73,10 @@ abstract class HybridTrackPlayerSpec: HybridObject() {
@@ -4642,13 +5746,29 @@ index 608d410..0e1ed54 100644
    @DoNotStrip
    @Keep
    abstract fun setRepeatMode(mode: RepeatMode): Promise<Unit>
-@@ -169,6 +173,10 @@ abstract class HybridTrackPlayerSpec: HybridObject() {
+@@ -169,6 +173,26 @@ abstract class HybridTrackPlayerSpec: HybridObject() {
    @Keep
    abstract fun setVolume(volume: Double): Promise<Unit>
    
 +  @DoNotStrip
 +  @Keep
 +  abstract fun setTrackBoosts(boosts: Map<String, Double>): Promise<Unit>
++  
++  @DoNotStrip
++  @Keep
++  abstract fun setBlendEnabled(enabled: Boolean): Promise<Unit>
++  
++  @DoNotStrip
++  @Keep
++  abstract fun armBlend(planJson: String): Promise<Boolean>
++  
++  @DoNotStrip
++  @Keep
++  abstract fun cancelBlend(): Promise<Unit>
++  
++  @DoNotStrip
++  @Keep
++  abstract fun measureBlendAlignment(filesJson: String): Promise<Double>
 +  
    @DoNotStrip
    @Keep
@@ -4690,7 +5810,7 @@ index fffa76c..2c03959 100644
    /**
     * Specialized version of `std::function<void(const std::vector<TrackItem>&, double)>`.
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp b/node_modules/react-native-nitro-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
-index 05f3225..8b76929 100644
+index 05f3225..5a97f54 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/ios/c++/HybridTrackPlayerSpecSwift.hpp
 @@ -75,6 +75,7 @@ namespace margelo::nitro::nitroplayer { struct NotificationButtonEvent; }
@@ -4716,7 +5836,7 @@ index 05f3225..8b76929 100644
      inline std::shared_ptr<Promise<void>> setRepeatMode(RepeatMode mode) override {
        auto __result = _swiftPart.setRepeatMode(static_cast<int>(mode));
        if (__result.hasError()) [[unlikely]] {
-@@ -308,6 +317,14 @@ namespace margelo::nitro::nitroplayer {
+@@ -308,6 +317,46 @@ namespace margelo::nitro::nitroplayer {
        auto __value = std::move(__result.value());
        return __value;
      }
@@ -4728,11 +5848,43 @@ index 05f3225..8b76929 100644
 +      auto __value = std::move(__result.value());
 +      return __value;
 +    }
++    inline std::shared_ptr<Promise<void>> setBlendEnabled(bool enabled) override {
++      auto __result = _swiftPart.setBlendEnabled(std::forward<decltype(enabled)>(enabled));
++      if (__result.hasError()) [[unlikely]] {
++        std::rethrow_exception(__result.error());
++      }
++      auto __value = std::move(__result.value());
++      return __value;
++    }
++    inline std::shared_ptr<Promise<bool>> armBlend(const std::string& planJson) override {
++      auto __result = _swiftPart.armBlend(planJson);
++      if (__result.hasError()) [[unlikely]] {
++        std::rethrow_exception(__result.error());
++      }
++      auto __value = std::move(__result.value());
++      return __value;
++    }
++    inline std::shared_ptr<Promise<void>> cancelBlend() override {
++      auto __result = _swiftPart.cancelBlend();
++      if (__result.hasError()) [[unlikely]] {
++        std::rethrow_exception(__result.error());
++      }
++      auto __value = std::move(__result.value());
++      return __value;
++    }
++    inline std::shared_ptr<Promise<double>> measureBlendAlignment(const std::string& filesJson) override {
++      auto __result = _swiftPart.measureBlendAlignment(filesJson);
++      if (__result.hasError()) [[unlikely]] {
++        std::rethrow_exception(__result.error());
++      }
++      auto __value = std::move(__result.value());
++      return __value;
++    }
      inline std::shared_ptr<Promise<void>> updateTracks(const std::vector<TrackItem>& tracks) override {
        auto __result = _swiftPart.updateTracks(tracks);
        if (__result.hasError()) [[unlikely]] {
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift b/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
-index 8b84c45..3fc6d24 100644
+index 8b84c45..7cb8f59 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec.swift
 @@ -24,6 +24,7 @@ public protocol HybridTrackPlayerSpec_protocol: HybridObject {
@@ -4743,16 +5895,20 @@ index 8b84c45..3fc6d24 100644
    func setRepeatMode(mode: RepeatMode) throws -> Promise<Void>
    func getRepeatMode() throws -> RepeatMode
    func configure(config: PlayerConfig) throws -> Promise<Void>
-@@ -38,6 +39,7 @@ public protocol HybridTrackPlayerSpec_protocol: HybridObject {
+@@ -38,6 +39,11 @@ public protocol HybridTrackPlayerSpec_protocol: HybridObject {
    func setNotificationButtonState(state: NotificationButtonState) throws -> Void
    func onNotificationButtonPress(callback: @escaping (_ buttonId: String, _ track: TrackItem, _ event: NotificationButtonEvent) -> Void) throws -> Void
    func setVolume(volume: Double) throws -> Promise<Void>
 +  func setTrackBoosts(boosts: Dictionary<String, Double>) throws -> Promise<Void>
++  func setBlendEnabled(enabled: Bool) throws -> Promise<Void>
++  func armBlend(planJson: String) throws -> Promise<Bool>
++  func cancelBlend() throws -> Promise<Void>
++  func measureBlendAlignment(filesJson: String) throws -> Promise<Double>
    func updateTracks(tracks: [TrackItem]) throws -> Promise<Void>
    func getTracksById(trackIds: [String]) throws -> Promise<[TrackItem]>
    func getTracksNeedingUrls() throws -> Promise<[TrackItem]>
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift b/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
-index f799a5a..201b390 100644
+index f799a5a..8a99a70 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/ios/swift/HybridTrackPlayerSpec_cxx.swift
 @@ -346,6 +346,25 @@ open class HybridTrackPlayerSpec_cxx {
@@ -4781,7 +5937,7 @@ index f799a5a..201b390 100644
    @inline(__always)
    public final func setRepeatMode(mode: Int32) -> bridge.Result_std__shared_ptr_Promise_void___ {
      do {
-@@ -584,6 +603,33 @@ open class HybridTrackPlayerSpec_cxx {
+@@ -584,6 +603,109 @@ open class HybridTrackPlayerSpec_cxx {
      }
    }
    
@@ -4812,11 +5968,87 @@ index f799a5a..201b390 100644
 +    }
 +  }
 +  
++  @inline(__always)
++  public final func setBlendEnabled(enabled: Bool) -> bridge.Result_std__shared_ptr_Promise_void___ {
++    do {
++      let __result = try self.__implementation.setBlendEnabled(enabled: enabled)
++      let __resultCpp = { () -> bridge.std__shared_ptr_Promise_void__ in
++        let __promise = bridge.create_std__shared_ptr_Promise_void__()
++        let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_void__(__promise)
++        __result
++          .then({ __result in __promiseHolder.resolve() })
++          .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++        return __promise
++      }()
++      return bridge.create_Result_std__shared_ptr_Promise_void___(__resultCpp)
++    } catch (let __error) {
++      let __exceptionPtr = __error.toCpp()
++      return bridge.create_Result_std__shared_ptr_Promise_void___(__exceptionPtr)
++    }
++  }
++  
++  @inline(__always)
++  public final func armBlend(planJson: std.string) -> bridge.Result_std__shared_ptr_Promise_bool___ {
++    do {
++      let __result = try self.__implementation.armBlend(planJson: String(planJson))
++      let __resultCpp = { () -> bridge.std__shared_ptr_Promise_bool__ in
++        let __promise = bridge.create_std__shared_ptr_Promise_bool__()
++        let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_bool__(__promise)
++        __result
++          .then({ __result in __promiseHolder.resolve(__result) })
++          .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++        return __promise
++      }()
++      return bridge.create_Result_std__shared_ptr_Promise_bool___(__resultCpp)
++    } catch (let __error) {
++      let __exceptionPtr = __error.toCpp()
++      return bridge.create_Result_std__shared_ptr_Promise_bool___(__exceptionPtr)
++    }
++  }
++  
++  @inline(__always)
++  public final func cancelBlend() -> bridge.Result_std__shared_ptr_Promise_void___ {
++    do {
++      let __result = try self.__implementation.cancelBlend()
++      let __resultCpp = { () -> bridge.std__shared_ptr_Promise_void__ in
++        let __promise = bridge.create_std__shared_ptr_Promise_void__()
++        let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_void__(__promise)
++        __result
++          .then({ __result in __promiseHolder.resolve() })
++          .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++        return __promise
++      }()
++      return bridge.create_Result_std__shared_ptr_Promise_void___(__resultCpp)
++    } catch (let __error) {
++      let __exceptionPtr = __error.toCpp()
++      return bridge.create_Result_std__shared_ptr_Promise_void___(__exceptionPtr)
++    }
++  }
++  
++  @inline(__always)
++  public final func measureBlendAlignment(filesJson: std.string) -> bridge.Result_std__shared_ptr_Promise_double___ {
++    do {
++      let __result = try self.__implementation.measureBlendAlignment(filesJson: String(filesJson))
++      let __resultCpp = { () -> bridge.std__shared_ptr_Promise_double__ in
++        let __promise = bridge.create_std__shared_ptr_Promise_double__()
++        let __promiseHolder = bridge.wrap_std__shared_ptr_Promise_double__(__promise)
++        __result
++          .then({ __result in __promiseHolder.resolve(__result) })
++          .catch({ __error in __promiseHolder.reject(__error.toCpp()) })
++        return __promise
++      }()
++      return bridge.create_Result_std__shared_ptr_Promise_double___(__resultCpp)
++    } catch (let __error) {
++      let __exceptionPtr = __error.toCpp()
++      return bridge.create_Result_std__shared_ptr_Promise_double___(__exceptionPtr)
++    }
++  }
++  
    @inline(__always)
    public final func updateTracks(tracks: bridge.std__vector_TrackItem_) -> bridge.Result_std__shared_ptr_Promise_void___ {
      do {
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp b/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
-index c77060f..dce0ef9 100644
+index c77060f..faf638e 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.cpp
 @@ -25,6 +25,7 @@ namespace margelo::nitro::nitroplayer {
@@ -4827,16 +6059,20 @@ index c77060f..dce0ef9 100644
        prototype.registerHybridMethod("setRepeatMode", &HybridTrackPlayerSpec::setRepeatMode);
        prototype.registerHybridMethod("getRepeatMode", &HybridTrackPlayerSpec::getRepeatMode);
        prototype.registerHybridMethod("configure", &HybridTrackPlayerSpec::configure);
-@@ -39,6 +40,7 @@ namespace margelo::nitro::nitroplayer {
+@@ -39,6 +40,11 @@ namespace margelo::nitro::nitroplayer {
        prototype.registerHybridMethod("setNotificationButtonState", &HybridTrackPlayerSpec::setNotificationButtonState);
        prototype.registerHybridMethod("onNotificationButtonPress", &HybridTrackPlayerSpec::onNotificationButtonPress);
        prototype.registerHybridMethod("setVolume", &HybridTrackPlayerSpec::setVolume);
 +      prototype.registerHybridMethod("setTrackBoosts", &HybridTrackPlayerSpec::setTrackBoosts);
++      prototype.registerHybridMethod("setBlendEnabled", &HybridTrackPlayerSpec::setBlendEnabled);
++      prototype.registerHybridMethod("armBlend", &HybridTrackPlayerSpec::armBlend);
++      prototype.registerHybridMethod("cancelBlend", &HybridTrackPlayerSpec::cancelBlend);
++      prototype.registerHybridMethod("measureBlendAlignment", &HybridTrackPlayerSpec::measureBlendAlignment);
        prototype.registerHybridMethod("updateTracks", &HybridTrackPlayerSpec::updateTracks);
        prototype.registerHybridMethod("getTracksById", &HybridTrackPlayerSpec::getTracksById);
        prototype.registerHybridMethod("getTracksNeedingUrls", &HybridTrackPlayerSpec::getTracksNeedingUrls);
 diff --git a/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp b/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
-index 36427f2..93f8ac6 100644
+index 36427f2..b1db80f 100644
 --- a/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
 +++ b/node_modules/react-native-nitro-player/nitrogen/generated/shared/c++/HybridTrackPlayerSpec.hpp
 @@ -46,6 +46,7 @@ namespace margelo::nitro::nitroplayer { struct NotificationButtonEvent; }
@@ -4855,16 +6091,20 @@ index 36427f2..93f8ac6 100644
        virtual std::shared_ptr<Promise<void>> setRepeatMode(RepeatMode mode) = 0;
        virtual RepeatMode getRepeatMode() = 0;
        virtual std::shared_ptr<Promise<void>> configure(const PlayerConfig& config) = 0;
-@@ -103,6 +105,7 @@ namespace margelo::nitro::nitroplayer {
+@@ -103,6 +105,11 @@ namespace margelo::nitro::nitroplayer {
        virtual void setNotificationButtonState(const NotificationButtonState& state) = 0;
        virtual void onNotificationButtonPress(const std::function<void(const std::string& /* buttonId */, const TrackItem& /* track */, const NotificationButtonEvent& /* event */)>& callback) = 0;
        virtual std::shared_ptr<Promise<void>> setVolume(double volume) = 0;
 +      virtual std::shared_ptr<Promise<void>> setTrackBoosts(const std::unordered_map<std::string, double>& boosts) = 0;
++      virtual std::shared_ptr<Promise<void>> setBlendEnabled(bool enabled) = 0;
++      virtual std::shared_ptr<Promise<bool>> armBlend(const std::string& planJson) = 0;
++      virtual std::shared_ptr<Promise<void>> cancelBlend() = 0;
++      virtual std::shared_ptr<Promise<double>> measureBlendAlignment(const std::string& filesJson) = 0;
        virtual std::shared_ptr<Promise<void>> updateTracks(const std::vector<TrackItem>& tracks) = 0;
        virtual std::shared_ptr<Promise<std::vector<TrackItem>>> getTracksById(const std::vector<std::string>& trackIds) = 0;
        virtual std::shared_ptr<Promise<std::vector<TrackItem>>> getTracksNeedingUrls() = 0;
 diff --git a/node_modules/react-native-nitro-player/src/mock.ts b/node_modules/react-native-nitro-player/src/mock.ts
-index e342a22..504f993 100644
+index e342a22..2423e1a 100644
 --- a/node_modules/react-native-nitro-player/src/mock.ts
 +++ b/node_modules/react-native-nitro-player/src/mock.ts
 @@ -149,6 +149,7 @@ export const TrackPlayer: MockedHybridObject<TrackPlayerType> = {
@@ -4875,16 +6115,20 @@ index e342a22..504f993 100644
    setRepeatMode: resolved(undefined),
    getRepeatMode: returns('off'),
    configure: resolved(undefined),
-@@ -163,6 +164,7 @@ export const TrackPlayer: MockedHybridObject<TrackPlayerType> = {
+@@ -163,6 +164,11 @@ export const TrackPlayer: MockedHybridObject<TrackPlayerType> = {
    setNotificationButtonState: noop(),
    onNotificationButtonPress: noop(),
    setVolume: resolved(undefined),
 +  setTrackBoosts: resolved(undefined),
++  setBlendEnabled: resolved(undefined),
++  armBlend: resolved(false),
++  cancelBlend: resolved(undefined),
++  measureBlendAlignment: resolved(0),
    updateTracks: resolved(undefined),
    getTracksById: resolvedEmpty(),
    getTracksNeedingUrls: resolvedEmpty(),
 diff --git a/node_modules/react-native-nitro-player/src/specs/TrackPlayer.nitro.ts b/node_modules/react-native-nitro-player/src/specs/TrackPlayer.nitro.ts
-index 1bc9994..43b2a6f 100644
+index 1bc9994..d014d29 100644
 --- a/node_modules/react-native-nitro-player/src/specs/TrackPlayer.nitro.ts
 +++ b/node_modules/react-native-nitro-player/src/specs/TrackPlayer.nitro.ts
 @@ -97,6 +97,11 @@ export interface TrackPlayer extends HybridObject<{
@@ -4899,7 +6143,7 @@ index 1bc9994..43b2a6f 100644
    setRepeatMode(mode: RepeatMode): Promise<void>
    getRepeatMode(): RepeatMode
    configure(config: PlayerConfig): Promise<void>
-@@ -151,6 +156,11 @@ export interface TrackPlayer extends HybridObject<{
+@@ -151,6 +156,31 @@ export interface TrackPlayer extends HybridObject<{
    ): void
  
    setVolume(volume: number): Promise<void>
@@ -4908,6 +6152,26 @@ index 1bc9994..43b2a6f 100644
 +   * plays at 1. Replaces the last set.
 +   */
 +  setTrackBoosts(boosts: Record<string, number>): Promise<void>
++
++  /** iOS only. Lets the audio tap mix a prepared transition. Off by default; a no-op on Android. */
++  setBlendEnabled(enabled: boolean): Promise<void>
++
++  /**
++   * iOS only. Pre-renders a transition from the current track into the next queued one.
++   * `planJson` is `{ outgoingId, incomingId, recipe, incomingLevelScale, files }`; file values are
++   * local paths. Resolves true once armed, false when the plan cannot be armed (also always on
++   * Android).
++   */
++  armBlend(planJson: string): Promise<boolean>
++
++  /** iOS only. Drops any armed or rendered transition and restores the plain next item. */
++  cancelBlend(): Promise<void>
++
++  /**
++   * iOS only. `filesJson` is `{ original, vocals, drums }` local paths. Resolves the lag, in
++   * frames, between the original and vocals + drums; -1 on Android.
++   */
++  measureBlendAlignment(filesJson: string): Promise<number>
  
    /**
     * Update entire track objects across all playlists
