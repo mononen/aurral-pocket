@@ -796,6 +796,32 @@ describe("Clear Cache", () => {
   });
 });
 
+describe("the stems Blend fetched", () => {
+  it.each(["clearAudioCache", "forgetAudioCache"] as const)(
+    "go with %s, and one on its way doesn't come after",
+    async (clear) => {
+      start();
+      const { fetchStem } = require("@/lib/offline/stem-cache");
+      const song = {
+        mediaFileId: 7,
+        analysis: { analyzerVersion: "1.0.0-aac", source: { mtimeMs: 1 } },
+        stems: { codec: "aac", vocalsUrl: "/vocals", drumsUrl: "/drums" },
+      };
+      const vocals = fetchStem(song, "vocals");
+      fs.downloads[0].finish(MB);
+      const file = `file://${await vocals}`;
+      expect(fs.fakeFileExists(file)).toBe(true);
+      const drums = fetchStem(song, "drums");
+
+      await cache[clear]();
+
+      await expect(drums).rejects.toThrow();
+      expect(fs.fakeFileExists(file)).toBe(false);
+      expect(fs.downloads[1].cancelled).toBe(true);
+    },
+  );
+});
+
 describe("with Wi-Fi Only on", () => {
   it("waits out cellular, and stops a fetch when the phone moves onto it", async () => {
     start({ metered: true });

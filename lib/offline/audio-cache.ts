@@ -26,6 +26,7 @@ import {
   onDownloadHoldChange,
 } from "@/lib/offline/download";
 import { isOffline } from "@/lib/offline/network";
+import { clearStems } from "@/lib/offline/stem-cache";
 import {
   getPlaybackSettings,
   onPlaybackSettingsChange,
@@ -656,6 +657,7 @@ export function clearAudioCache(): Promise<void> {
     cancelInFlight();
     cancelTranscodes();
     dropPartFetched();
+    clearStems();
     waitForNextTrack = true;
     const files: Record<string, CachedFile> = {};
     const removed: string[] = [];
@@ -697,6 +699,7 @@ export function forgetAudioCache(): Promise<void> {
       try {
         const directory = cacheDirectory();
         if (directory.exists) directory.delete();
+        clearStems();
       } catch {}
       commit({ files: {} }, { persist: false });
       announce(removed);

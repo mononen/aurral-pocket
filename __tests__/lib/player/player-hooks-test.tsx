@@ -10,6 +10,12 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
   removeItem: jest.fn(),
 }));
 
+jest.mock("@/lib/player/blend", () => ({
+  prepareBlend: jest.fn(async () => {}),
+  replanBlend: jest.fn(async () => {}),
+  wireBlend: jest.fn(),
+}));
+
 import { act, renderHook } from "@testing-library/react-native";
 import {
   onTrackStarted,
@@ -27,6 +33,7 @@ import {
   useProgress,
   useQueue,
 } from "@/lib/player/player";
+import { prepareBlend, replanBlend } from "@/lib/player/blend";
 import { PlayerQueue, TrackPlayer } from "react-native-nitro-player";
 import { callbackManager } from "react-native-nitro-player/src/hooks/callbackManager";
 
@@ -129,7 +136,6 @@ describe("useCurrentTrack", () => {
   });
 });
 
-// Each call that prepares a Blend first has the engine drop the last one.
 describe("a Blend the engine dropped by itself", () => {
   beforeEach(async () => {
     await act(async () => {
@@ -137,23 +143,23 @@ describe("a Blend the engine dropped by itself", () => {
       engine.stateChange("playing", undefined);
       engine.progress(10, 240, false);
     });
-    player.cancelBlend.mockClear();
+    jest.mocked(prepareBlend).mockClear();
   });
 
   it("is prepared again after a pause", async () => {
     await act(async () => engine.stateChange("paused", undefined));
-    expect(player.cancelBlend).not.toHaveBeenCalled();
+    expect(prepareBlend).not.toHaveBeenCalled();
 
     await act(async () => engine.stateChange("playing", undefined));
-    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+    expect(prepareBlend).toHaveBeenCalledTimes(1);
   });
 
   it("is prepared again after a seek from the lock screen, but not after a flagged report that didn't move", async () => {
     await act(async () => engine.progress(90, 240, true));
-    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+    expect(replanBlend).toHaveBeenCalledTimes(1);
 
     await act(async () => engine.progress(90.5, 240, true));
-    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+    expect(replanBlend).toHaveBeenCalledTimes(1);
   });
 });
 

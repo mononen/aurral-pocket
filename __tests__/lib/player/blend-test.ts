@@ -3,13 +3,28 @@ import type { MixInfo } from "@/lib/api/mix";
 import type { PlayerTrack } from "@/lib/player/track-item";
 import type * as FakeFileSystem from "@/test-support/expo-file-system";
 
-jest.mock("@/constants/platform", () => ({ IS_IOS: true, IS_ANDROID: false }));
+let mockIOS = true;
+jest.mock("@/constants/platform", () => ({
+  get IS_IOS() {
+    return mockIOS;
+  },
+  get IS_ANDROID() {
+    return !mockIOS;
+  },
+}));
 jest.mock("@/lib/api/mix", () => ({ getMixInfo: jest.fn() }));
 jest.mock("@/lib/player/player-log", () => ({ notePlayer: jest.fn() }));
 jest.mock("@/lib/server-health", () => ({
   serverListsFeature: jest.fn(() => true),
 }));
-jest.mock("@/lib/player/levelling", () => ({ levelFor: jest.fn(() => 1) }));
+jest.mock("@/lib/player/levelling", () => ({
+  levelFor: jest.fn(() => 1),
+  shownTrackLevel: jest.fn(() => 1),
+  playsAtFullVolume: jest.fn(() => true),
+}));
+jest.mock("@/lib/player/loudness", () => ({
+  onLoudnessMeasured: jest.fn(() => () => {}),
+}));
 jest.mock("@/lib/player/track-sources", () => ({
   localFilePath: jest.fn(),
   transcodeFor: jest.fn(),
@@ -44,6 +59,10 @@ let onEngineTracksUpdated: jest.Mock;
 let streamHasRoom: jest.Mock;
 let isMetered: jest.Mock;
 let sleepTimer: typeof import("@/lib/player/sleep-timer");
+let levelling: jest.Mocked<typeof import("@/lib/player/levelling")>;
+let onLoudnessMeasured: jest.Mock;
+let notePlayer: jest.Mock;
+let setActiveScope: typeof import("@/lib/account-scope").setActiveScope;
 
 function analysis(bpm: number, beatCount: number): MixAnalysis {
   const period = 60 / bpm;
@@ -107,6 +126,7 @@ const A = track("10");
 const B = track("11");
 
 function start() {
+  mockIOS = true;
   jest.resetModules();
   fs = require("@/test-support/expo-file-system");
   fs.resetFileSystem();
@@ -122,6 +142,10 @@ function start() {
     require("@/lib/player/track-sources").onEngineTracksUpdated;
   isMetered = require("@/lib/offline/network").isMetered;
   sleepTimer = require("@/lib/player/sleep-timer");
+  levelling = require("@/lib/player/levelling");
+  onLoudnessMeasured = require("@/lib/player/loudness").onLoudnessMeasured;
+  notePlayer = require("@/lib/player/player-log").notePlayer;
+  setActiveScope = require("@/lib/account-scope").setActiveScope;
   const client = require("@/lib/api/client");
   client.setBaseUrl("https://music.example");
   client.setAuthToken("token-1");
@@ -153,11 +177,23 @@ async function until(done: () => boolean) {
 }
 
 /** Finishes the four stem downloads a Blend with stems starts. */
-async function finishStemDownloads() {
-  for (let i = 0; i < 4; i++) {
+async function finishStemDownloads(after = 0) {
+  for (let i = after; i < after + 4; i++) {
     await until(() => fs.downloads.length > i);
     fs.downloads[i].finish(1_000);
   }
+}
+
+/** The engine holds a Blend of A into B, and its calls so far are forgotten. */
+async function armed() {
+  engine.armBlend.mockResolvedValue(true);
+  const prepared = blend.prepareBlend();
+  await finishStemDownloads();
+  await prepared;
+  const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
+  engine.armBlend.mockClear();
+  engine.cancelBlend.mockClear();
+  return sent;
 }
 
 beforeEach(start);
@@ -168,7 +204,6 @@ describe("preparing a Blend", () => {
     await finishStemDownloads();
     await prepared;
 
-    expect(engine.cancelBlend).toHaveBeenCalledTimes(1);
     expect(engine.armBlend).toHaveBeenCalledTimes(1);
     const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
     const expected = planner.planTransition({
@@ -193,10 +228,10 @@ describe("preparing a Blend", () => {
       incomingLevelScale: 1,
       files: {
         incoming: "/caches/prefetch/11.flac",
-        outgoingVocals: "/caches/blend/7/vocals.m4a",
-        outgoingDrums: "/caches/blend/7/drums.m4a",
-        incomingVocals: "/caches/blend/8/vocals.m4a",
-        incomingDrums: "/caches/blend/8/drums.m4a",
+        outgoingVocals: "/caches/blend/1_7_1.0.0-aac_1/vocals.m4a",
+        outgoingDrums: "/caches/blend/1_7_1.0.0-aac_1/drums.m4a",
+        incomingVocals: "/caches/blend/1_8_1.0.0-aac_1/vocals.m4a",
+        incomingDrums: "/caches/blend/1_8_1.0.0-aac_1/drums.m4a",
       },
     });
     expect(fs.downloads.map((download) => download.url).sort()).toEqual([
@@ -207,17 +242,14 @@ describe("preparing a Blend", () => {
     ]);
   });
 
-  it("leaves an armed plan alone once its overlap is near, for the same pair", async () => {
-    engine.armBlend.mockResolvedValue(true);
-    const first = blend.prepareBlend();
-    await finishStemDownloads();
-    await first;
-    const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
-    engine.cancelBlend.mockClear();
-    engine.armBlend.mockClear();
+  it.each([
+    ["just ahead of its overlap, which the engine may play already", -2.5],
+    ["inside its overlap", 3],
+  ])("leaves an armed plan alone %s", async (_where, offset) => {
+    const { recipe } = await armed();
 
     state.player.progressSnapshot = {
-      position: sent.recipe.outgoingStartSec + 3,
+      position: recipe.outgoingStartSec + offset,
       duration: 200,
     };
     await blend.prepareBlend();
@@ -226,28 +258,87 @@ describe("preparing a Blend", () => {
     expect(engine.armBlend).not.toHaveBeenCalled();
   });
 
-  it("arms again after the next track's file is updated early in the track", async () => {
-    engine.armBlend.mockResolvedValue(true);
-    const first = blend.prepareBlend();
-    await finishStemDownloads();
-    await first;
-    engine.cancelBlend.mockClear();
-    engine.armBlend.mockClear();
+  it("cancels the plan the engine holds before it arms another", async () => {
+    await armed();
 
     await blend.prepareBlend();
 
     expect(engine.cancelBlend).toHaveBeenCalledTimes(1);
     expect(engine.armBlend).toHaveBeenCalledTimes(1);
+    expect(engine.cancelBlend.mock.invocationCallOrder[0]).toBeLessThan(
+      engine.armBlend.mock.invocationCallOrder[0],
+    );
   });
 
-  it("cancels the engine's earlier plan before anything else", async () => {
-    getMixInfo.mockImplementation(() => new Promise(() => {}));
-    void blend.prepareBlend();
-    await until(() => getMixInfo.mock.calls.length > 0);
+  it("fetches a song's stems again for another server", async () => {
+    await armed();
 
-    expect(engine.cancelBlend).toHaveBeenCalledTimes(1);
-    expect(engine.cancelBlend.mock.invocationCallOrder[0]).toBeLessThan(
-      getMixInfo.mock.invocationCallOrder[0],
+    setActiveScope({ accountId: "2", serverId: "2" });
+    const elsewhere = blend.prepareBlend();
+    await finishStemDownloads(4);
+    await elsewhere;
+    expect(fs.downloads).toHaveLength(8);
+    expect(new Set(fs.downloads.map((task) => task.destination)).size).toBe(8);
+  });
+
+  it.each([
+    [
+      "its file was replaced",
+      (again: MixAnalysis) => (again.source.mtimeMs = 2),
+    ],
+    [
+      "a newer analyzer split it",
+      (again: MixAnalysis) => (again.analyzerVersion = "1.1.0-aac"),
+    ],
+  ])("fetches a song's stems again once %s", async (_why, change) => {
+    await armed();
+    const client = require("@/lib/api/client");
+    // The app keeps an analysis until it starts again, or finds the server
+    // at another address.
+    client.setBaseUrl("https://home.example");
+    getMixInfo.mockImplementation(async (_album: string, id: string) => {
+      if (id === "11") return info(8, 124);
+      const again = info(7, 120);
+      change(again.analysis);
+      return again;
+    });
+    const prepared = blend.prepareBlend();
+    await until(() => fs.downloads.length > 4);
+    fs.downloads[4].finish(1_000);
+    await until(() => fs.downloads.length > 5);
+    fs.downloads[5].finish(1_000);
+    await prepared;
+
+    expect(fs.downloads.slice(4).map((task) => task.url)).toEqual([
+      expect.stringContaining("/mix/stems/7/vocals"),
+      expect.stringContaining("/mix/stems/7/drums"),
+    ]);
+  });
+
+  it("levels the next track against the level this one started at", async () => {
+    levelling.shownTrackLevel.mockReturnValue(0.8);
+    levelling.levelFor.mockImplementation((item) =>
+      item?.id === "11" ? 0.4 : 0.5,
+    );
+    transcodeFor.mockReturnValue({ format: "aac", kbps: 128 });
+    await blend.prepareBlend();
+
+    const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
+    expect(sent.incomingLevelScale).toBeCloseTo(0.5);
+  });
+
+  it("releases its downloads, and logs one that failed", async () => {
+    const release = jest.spyOn(fs.DownloadTask.prototype, "release");
+    const prepared = blend.prepareBlend();
+    await until(() => fs.downloads.length > 0);
+    fs.downloads[0].finish(1_000);
+    await until(() => fs.downloads.length > 1);
+    fs.downloads[1].fail("HTTP 500");
+    await prepared;
+
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(notePlayer).toHaveBeenCalledWith(
+      expect.stringContaining("HTTP 500"),
     );
   });
 
@@ -384,13 +475,14 @@ describe("preparing a Blend", () => {
 
     expect(fs.fakeFileExists("file:///caches/blend/1/vocals.m4a")).toBe(false);
     expect(fs.fakeFileExists("file:///caches/blend/2/vocals.m4a")).toBe(true);
-    expect(fs.fakeFileExists("file:///caches/blend/7/vocals.m4a")).toBe(true);
+    expect(
+      fs.fakeFileExists("file:///caches/blend/1_7_1.0.0-aac_1/vocals.m4a"),
+    ).toBe(true);
   });
 });
 
 describe("leaving Blend disarmed", () => {
   it.each([
-    ["Blend is off", () => settings.setPlaybackSettings({ blend: false })],
     ["casting", () => (state.player.casting = true)],
     ["paused", () => (state.player.playbackState = "paused")],
     ["the player sleeps at the song's end", () => sleepTimer.sleepAtSongEnd()],
@@ -411,6 +503,18 @@ describe("leaving Blend disarmed", () => {
       },
     ],
     ["repeat is one", () => (state.player.repeatMode = "one")],
+    [
+      "the volume has to change with the track",
+      () => levelling.playsAtFullVolume.mockReturnValue(false),
+    ],
+    [
+      "this track is longer than Aurral analyzes",
+      () => (state.player.displayedTrack = { ...A, duration: 901 }),
+    ],
+    [
+      "the next track is longer than Aurral analyzes",
+      () => (state.player.queueOrder = [A, { ...B, duration: 901 }]),
+    ],
     ["the server lacks it", () => serverListsFeature.mockReturnValue(false)],
     ["nothing follows", () => (state.player.queueOrder = [A])],
     [
@@ -418,11 +522,28 @@ describe("leaving Blend disarmed", () => {
       () => (state.player.queueOrder = [A, { ...B, isPreview: true }]),
     ],
   ])("when %s", async (_case, setUp) => {
+    await armed();
+    getMixInfo.mockClear();
     setUp();
     await blend.prepareBlend();
 
     expect(engine.cancelBlend).toHaveBeenCalledTimes(1);
     expect(getMixInfo).not.toHaveBeenCalled();
+    expect(engine.armBlend).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["with Blend off", () => settings.setPlaybackSettings({ blend: false })],
+    ["on Android", () => (mockIOS = false)],
+  ])("%s, never calls the engine", async (_case, setUp) => {
+    setUp();
+    blend.wireBlend();
+    await settings.playbackSettingsReady();
+    await blend.prepareBlend();
+    await blend.replanBlend();
+
+    expect(engine.setBlendEnabled).not.toHaveBeenCalled();
+    expect(engine.cancelBlend).not.toHaveBeenCalled();
     expect(engine.armBlend).not.toHaveBeenCalled();
   });
 
@@ -446,16 +567,56 @@ describe("leaving Blend disarmed", () => {
 });
 
 describe("following the switch", () => {
-  it("tells the engine once the stored setting is read, and again on a change", async () => {
+  it("tells the engine as Blend goes on and off, which drops the stems too", async () => {
     settings.setPlaybackSettings({ blend: false });
     blend.wireBlend();
     await settings.playbackSettingsReady();
-    await until(() => engine.setBlendEnabled.mock.calls.length > 0);
-    expect(engine.setBlendEnabled).toHaveBeenLastCalledWith(false);
 
     settings.setPlaybackSettings({ blend: true });
     expect(engine.setBlendEnabled).toHaveBeenLastCalledWith(true);
-    expect(engine.cancelBlend).toHaveBeenCalled();
+    await finishStemDownloads();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    expect(new fs.Directory(fs.Paths.cache, "blend").exists).toBe(true);
+
+    settings.setPlaybackSettings({ blend: false });
+    expect(engine.setBlendEnabled).toHaveBeenLastCalledWith(false);
+    expect(new fs.Directory(fs.Paths.cache, "blend").exists).toBe(false);
+  });
+
+  it("prepares again once either track is measured, as its level changes", async () => {
+    blend.wireBlend();
+    await settings.playbackSettingsReady();
+    await finishStemDownloads();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    engine.armBlend.mockClear();
+    const [measured] = onLoudnessMeasured.mock.calls[0];
+
+    measured("/library/stream/1/12", -9);
+    await until(() => false);
+    expect(engine.armBlend).not.toHaveBeenCalled();
+
+    measured(B.streamPath, -9);
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    expect(engine.armBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the overlap alone as the next track's details change", async () => {
+    engine.armBlend.mockResolvedValue(true);
+    blend.wireBlend();
+    await settings.playbackSettingsReady();
+    await finishStemDownloads();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    await until(() => false);
+    const { recipe } = JSON.parse(engine.armBlend.mock.calls[0][0]);
+    engine.cancelBlend.mockClear();
+    state.player.progressSnapshot = {
+      position: recipe.outgoingStartSec + 3,
+      duration: 200,
+    };
+
+    onEngineTracksUpdated.mock.calls[0][0](["11"]);
+    await until(() => false);
+    expect(engine.cancelBlend).not.toHaveBeenCalled();
   });
 
   it("prepares again as a sleep timer that holds it off is turned off", async () => {

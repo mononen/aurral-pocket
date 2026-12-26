@@ -75,6 +75,9 @@ export class File {
   get exists(): boolean {
     return files.has(this.uri);
   }
+  get parentDirectory(): Directory {
+    return new Directory(parentOf(this.uri));
+  }
   get size(): number {
     return files.get(this.uri) ?? 0;
   }

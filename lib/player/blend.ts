@@ -1,24 +1,33 @@
 import { TrackPlayer } from "react-native-nitro-player";
-import { Directory, File, Paths } from "expo-file-system";
 import { IS_IOS } from "@/constants/platform";
-import {
-  buildAuthenticatedUrl,
-  customHeadersFor,
-  getServerUrl,
-} from "@/lib/api/client";
+import { getServerUrl } from "@/lib/api/client";
 import { getMixInfo, type MixInfo } from "@/lib/api/mix";
+import { MAX_BLEND_DURATION_MS } from "@/lib/automix/analysis";
 import {
   planTransition,
   type TrackMix,
   type TransitionRecipe,
 } from "@/lib/automix/planner";
 import { onCachedFilesChange, streamHasRoom } from "@/lib/offline/audio-cache";
-import { downloadHold, enginePath } from "@/lib/offline/download";
-import { levelFor } from "@/lib/player/levelling";
+import { downloadHold } from "@/lib/offline/download";
+import {
+  cachedStem,
+  clearStems,
+  fetchStem,
+  trimStems,
+  type Stem,
+} from "@/lib/offline/stem-cache";
+import {
+  levelFor,
+  playsAtFullVolume,
+  shownTrackLevel,
+} from "@/lib/player/levelling";
+import { onLoudnessMeasured } from "@/lib/player/loudness";
 import {
   getPlaybackSettings,
   onPlaybackSettingsChange,
   playbackSettingsReady,
+  type PlaybackSettings,
 } from "@/lib/player/playback-settings";
 import { notePlayer } from "@/lib/player/player-log";
 import {
@@ -48,7 +57,11 @@ import { serverListsFeature } from "@/lib/server-health";
  */
 
 const PENDING_MIX_MS = 10 * 60_000;
-const STEM_CACHE_BYTES = 500_000_000;
+/**
+ * Seconds ahead of an overlap from which its plan stands: the engine mixes a
+ * second or so ahead of what's heard, and reports where it is once a second.
+ */
+const OVERLAP_MARGIN_SEC = 3;
 
 type Cached = { info: MixInfo | null; expires: number };
 const mixInfos = new Map<string, Cached>();
@@ -59,6 +72,9 @@ let armedPlan: {
   incomingId: string;
   recipe: TransitionRecipe;
 } | null = null;
+
+/** Set from sending a plan on, until the engine is told to drop it. */
+let engineMayHold = false;
 
 /** Replaced by every call, so a call that was passed over stops waiting. */
 let current: AbortController | null = null;
@@ -99,98 +115,32 @@ function waitForFile(
   });
 }
 
-function stemDirectory(mediaFileId: number): Directory {
-  return new Directory(Paths.cache, "blend", String(mediaFileId));
-}
-
-/** Stem downloads under way, by file, which outlive the call that started them. */
-const stemDownloads = new Map<string, Promise<void>>();
-
 /**
- * Fetches a stem unless the phone has it, once the playing song's stream can
- * spare the connection. Resolves with its path.
+ * A stem's path, fetched unless the phone has it, once the playing song's
+ * stream can spare the connection.
  */
-async function fetchStem(
+async function stemPath(
   info: MixInfo,
-  stem: "vocals" | "drums",
+  stem: Stem,
   signal: AbortSignal,
 ): Promise<string> {
-  const { codec, vocalsUrl, drumsUrl } = info.stems!;
-  const directory = stemDirectory(info.mediaFileId);
-  const file = new File(
-    directory,
-    `${stem}.${codec === "aac" ? "m4a" : "flac"}`,
-  );
-  if (file.exists) return enginePath(file);
-  if (downloadHold() !== null) throw new Error("Downloads are on hold");
+  const cached = cachedStem(info, stem);
+  if (cached) return cached;
+  if (downloadHold() !== null) throw new Error("downloads are on hold");
   await streamHasRoom(signal);
-  if (signal.aborted) throw new Error("Passed over");
-  let download = stemDownloads.get(file.uri);
-  if (!download) {
-    download = downloadStem(
-      directory,
-      file,
-      stem === "vocals" ? vocalsUrl : drumsUrl,
-    ).finally(() => stemDownloads.delete(file.uri));
-    stemDownloads.set(file.uri, download);
-  }
-  await download;
-  return enginePath(file);
+  if (signal.aborted) throw new Error("passed over");
+  return fetchStem(info, stem);
 }
 
-async function downloadStem(
-  directory: Directory,
-  file: File,
-  path: string,
-): Promise<void> {
-  const url = buildAuthenticatedUrl(path);
-  if (!url) throw new Error("No session");
-  directory.create({ intermediates: true, idempotent: true });
-  // A download that stops half way must not look like a stem later.
-  const partial = new File(directory, `${file.name}.part`);
-  try {
-    if (partial.exists) partial.delete();
-    const downloaded = await File.createDownloadTask(url, partial, {
-      headers: customHeadersFor(url),
-      sessionType: "foreground",
-    }).downloadAsync();
-    if (!downloaded) throw new Error("Stem download stopped");
-    await downloaded.move(file);
-  } catch (error) {
-    if (partial.exists) partial.delete();
-    throw error;
-  }
-}
+/** Aurral doesn't analyze longer ones. */
+const isTooLong = (item: PlayerTrack) =>
+  item.duration * 1000 > MAX_BLEND_DURATION_MS;
 
-/** Deletes the oldest stems until the folder fits, never one in `keep`. */
-function trimStemCache(keep: Set<string>): void {
-  const root = new Directory(Paths.cache, "blend");
-  if (!root.exists) return;
-  const files: { file: File; bytes: number; modified: number }[] = [];
-  const folders: Directory[] = [];
-  for (const folder of root.list()) {
-    if (!(folder instanceof Directory)) continue;
-    folders.push(folder);
-    for (const file of folder.list()) {
-      if (!(file instanceof File)) continue;
-      files.push({
-        file,
-        bytes: file.size ?? 0,
-        modified: file.info().modificationTime ?? 0,
-      });
-    }
-  }
-  let total = files.reduce((sum, { bytes }) => sum + bytes, 0);
-  files.sort((a, b) => a.modified - b.modified);
-  for (const { file, bytes } of files) {
-    if (total <= STEM_CACHE_BYTES) break;
-    if (keep.has(enginePath(file))) continue;
-    file.delete();
-    total -= bytes;
-  }
-  for (const folder of folders) {
-    if (folder.list().length === 0) folder.delete();
-  }
+/** Has the engine drop what it holds, if it may hold anything. */
+async function dropEnginePlan(): Promise<void> {
+  if (!engineMayHold) return;
+  engineMayHold = false;
+  await TrackPlayer.cancelBlend().catch(() => {});
 }
 
 /**
@@ -199,6 +149,12 @@ function trimStemCache(keep: Set<string>): void {
  */
 export async function prepareBlend(): Promise<void> {
   current?.abort();
+  if (!IS_IOS || !getPlaybackSettings().blend) {
+    // Turned off, the engine drops its plan by itself.
+    armedPlan = null;
+    engineMayHold = false;
+    return;
+  }
   const run = new AbortController();
   current = run;
   const { signal } = run;
@@ -214,15 +170,13 @@ export async function prepareBlend(): Promise<void> {
     incoming &&
     held.outgoingId === queueEntryId(outgoing) &&
     held.incomingId === queueEntryId(incoming) &&
-    currentPosition() >= held.recipe.outgoingStartSec - 1
+    currentPosition() >= held.recipe.outgoingStartSec - OVERLAP_MARGIN_SEC
   ) {
     armedPlan = held;
     return;
   }
-  await TrackPlayer.cancelBlend().catch(() => {});
+  await dropEnginePlan();
   if (
-    !getPlaybackSettings().blend ||
-    !IS_IOS ||
     player.playbackState !== "playing" ||
     player.casting ||
     player.repeatMode === "one" ||
@@ -231,7 +185,10 @@ export async function prepareBlend(): Promise<void> {
     !incoming ||
     outgoing.isPreview ||
     incoming.isPreview ||
+    isTooLong(outgoing) ||
+    isTooLong(incoming) ||
     sleepsAtEndOf(queueEntryId(outgoing)) ||
+    !playsAtFullVolume() ||
     !libraryIdsOf(outgoing.streamPath) ||
     !libraryIdsOf(incoming.streamPath)
   ) {
@@ -292,12 +249,13 @@ export async function prepareBlend(): Promise<void> {
           ["incomingVocals", incomingInfo, "vocals"],
           ["incomingDrums", incomingInfo, "drums"],
         ] as const) {
-          stems[layer] = await fetchStem(info, stem, signal);
+          stems[layer] = await stemPath(info, stem, signal);
         }
         Object.assign(files, stems);
-        trimStemCache(new Set(Object.values(files)));
-      } catch {
-        // The whole tracks blend without their stems.
+        trimStems(Object.values(stems));
+      } catch (error) {
+        if (stale()) return;
+        notePlayer(`blend goes without stems: ${messageOf(error)}`);
       }
       if (stale()) return;
       // The song played on during the downloads.
@@ -305,26 +263,27 @@ export async function prepareBlend(): Promise<void> {
       if (recipe.kind === "gapless") return;
     }
 
+    engineMayHold = true;
     const armed = await TrackPlayer.armBlend(
       JSON.stringify({
         outgoingId,
         incomingId,
         recipe,
-        incomingLevelScale: levelFor(incoming) / levelFor(outgoing),
+        incomingLevelScale: levelFor(incoming) / shownTrackLevel(),
         files,
       }),
     );
-    if (!armed) notePlayer("blend not armed");
-    // The call that replaced this one has cancelled, but its cancel may have
-    // run before this arm landed.
-    else if (stale()) await TrackPlayer.cancelBlend().catch(() => {});
-    else armedPlan = { outgoingId, incomingId, recipe };
+    // The call that replaced this one has had the engine drop it.
+    if (signal.aborted) return;
+    if (armed) armedPlan = { outgoingId, incomingId, recipe };
+    else notePlayer("blend not armed");
   } catch (error) {
-    notePlayer(
-      `blend failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    notePlayer(`blend failed: ${messageOf(error)}`);
   }
 }
+
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
 
 /** Prepares a Blend anew after a change the engine drops the last one at. */
 export function replanBlend(): Promise<void> {
@@ -334,30 +293,37 @@ export function replanBlend(): Promise<void> {
 
 /** Follow what a Blend depends on outside the queue. Called once. */
 export function wireBlend(): void {
-  let sent: boolean | null = null;
-  const send = (blend: boolean) => {
-    const on = blend && IS_IOS;
-    if (on === sent) return;
-    sent = on;
-    TrackPlayer.setBlendEnabled(on).catch(() => {
-      if (sent === on) sent = null;
-    });
-  };
-  let blend = getPlaybackSettings().blend;
-  onPlaybackSettingsChange((next) => {
-    if (next.blend === blend) return;
-    blend = next.blend;
-    send(blend);
+  if (!IS_IOS) return;
+  // The engine starts with Blend off.
+  let on = false;
+  let settings = getPlaybackSettings();
+  const follow = (next: PlaybackSettings) => {
+    const levelsAnew =
+      next.levelLoudTracks !== settings.levelLoudTracks ||
+      next.turnUpQuietTracks !== settings.turnUpQuietTracks;
+    settings = next;
+    if (next.blend !== on) {
+      on = next.blend;
+      void TrackPlayer.setBlendEnabled(on).catch(() => {});
+      if (!on) {
+        mixInfos.clear();
+        clearStems();
+      }
+    } else if (!levelsAnew) return;
     void prepareBlend();
-  });
+  };
+  onPlaybackSettingsChange(follow);
+  void playbackSettingsReady().then(() => follow(getPlaybackSettings()));
   onSleepTimerChange(() => void prepareBlend());
+  onLoudnessMeasured((streamPath) => {
+    const { displayedTrack: shown } = player;
+    const next = shown && trackAfter(shown);
+    if ([shown?.streamPath, next?.streamPath].includes(streamPath)) {
+      void prepareBlend();
+    }
+  });
   onEngineTracksUpdated((entryIds) => {
     const next = player.displayedTrack && trackAfter(player.displayedTrack);
-    if (next && entryIds.includes(queueEntryId(next))) void replanBlend();
-  });
-  void playbackSettingsReady().then(() => {
-    blend = getPlaybackSettings().blend;
-    send(blend);
-    void prepareBlend();
+    if (next && entryIds.includes(queueEntryId(next))) void prepareBlend();
   });
 }
