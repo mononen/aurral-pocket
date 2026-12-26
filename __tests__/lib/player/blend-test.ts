@@ -13,9 +13,18 @@ jest.mock("@/lib/player/levelling", () => ({ levelFor: jest.fn(() => 1) }));
 jest.mock("@/lib/player/track-sources", () => ({
   localFilePath: jest.fn(),
   transcodeFor: jest.fn(),
+  onEngineTracksUpdated: jest.fn(() => () => {}),
 }));
 jest.mock("@/lib/offline/audio-cache", () => ({
   onCachedFilesChange: jest.fn(() => () => {}),
+  streamHasRoom: jest.fn(async () => {}),
+}));
+jest.mock("@/lib/offline/network", () => ({
+  isOffline: () => false,
+  isMetered: jest.fn(() => false),
+  networkKnown: async () => {},
+  onNetworkChange: () => () => {},
+  onMeteredChange: () => () => {},
 }));
 
 // The blend module, the settings and the fake disk keep module state, so each
@@ -31,6 +40,10 @@ let localFilePath: jest.Mock;
 let transcodeFor: jest.Mock;
 let serverListsFeature: jest.Mock;
 let onCachedFilesChange: jest.Mock;
+let onEngineTracksUpdated: jest.Mock;
+let streamHasRoom: jest.Mock;
+let isMetered: jest.Mock;
+let sleepTimer: typeof import("@/lib/player/sleep-timer");
 
 function analysis(bpm: number, beatCount: number): MixAnalysis {
   const period = 60 / bpm;
@@ -104,6 +117,11 @@ function start() {
   serverListsFeature = require("@/lib/server-health").serverListsFeature;
   onCachedFilesChange =
     require("@/lib/offline/audio-cache").onCachedFilesChange;
+  streamHasRoom = require("@/lib/offline/audio-cache").streamHasRoom;
+  onEngineTracksUpdated =
+    require("@/lib/player/track-sources").onEngineTracksUpdated;
+  isMetered = require("@/lib/offline/network").isMetered;
+  sleepTimer = require("@/lib/player/sleep-timer");
   const client = require("@/lib/api/client");
   client.setBaseUrl("https://music.example");
   client.setAuthToken("token-1");
@@ -116,6 +134,7 @@ function start() {
   state.player.queueOrder = [A, B];
   state.player.repeatMode = "off";
   state.player.casting = false;
+  state.player.playbackState = "playing";
   state.player.progressSnapshot = { position: 5, duration: 200 };
   getMixInfo.mockImplementation(async (_album: string, id: string) =>
     id === "10" ? info(7, 120) : info(8, 124),
@@ -135,8 +154,10 @@ async function until(done: () => boolean) {
 
 /** Finishes the four stem downloads a Blend with stems starts. */
 async function finishStemDownloads() {
-  await until(() => fs.downloads.length >= 4);
-  for (const download of fs.downloads) download.finish(1_000);
+  for (let i = 0; i < 4; i++) {
+    await until(() => fs.downloads.length > i);
+    fs.downloads[i].finish(1_000);
+  }
 }
 
 beforeEach(start);
@@ -244,15 +265,63 @@ describe("preparing a Blend", () => {
 
   it("plans without stems when a stem cannot be fetched", async () => {
     const prepared = blend.prepareBlend();
-    await until(() => fs.downloads.length >= 4);
+    await until(() => fs.downloads.length > 0);
     fs.downloads[0].fail("offline");
-    for (const download of fs.downloads.slice(1)) download.finish(1_000);
     await prepared;
 
     expect(engine.armBlend).toHaveBeenCalledTimes(1);
     const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
     expect(sent.recipe.usesStems).toBe(false);
     expect(Object.keys(sent.files)).toEqual(["incoming"]);
+  });
+
+  it("holds the stems back until the playing song's stream has room", async () => {
+    let makeRoom = () => {};
+    streamHasRoom.mockReturnValueOnce(
+      new Promise<void>((resolve) => (makeRoom = resolve)),
+    );
+    const prepared = blend.prepareBlend();
+    await until(() => streamHasRoom.mock.calls.length > 0);
+    expect(fs.downloads).toHaveLength(0);
+
+    makeRoom();
+    await finishStemDownloads();
+    await prepared;
+    expect(engine.armBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches no stems on cellular with Wi-Fi Only on", async () => {
+    isMetered.mockReturnValue(true);
+    settings.setPlaybackSettings({ wifiOnly: true });
+    await blend.prepareBlend();
+
+    expect(fs.downloads).toHaveLength(0);
+    const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
+    expect(sent.recipe.usesStems).toBe(false);
+  });
+
+  it("picks up a stem download a call that was passed over started", async () => {
+    const first = blend.prepareBlend();
+    await until(() => fs.downloads.length > 0);
+    const second = blend.prepareBlend();
+    await finishStemDownloads();
+    await Promise.all([first, second]);
+
+    expect(fs.downloads).toHaveLength(4);
+    expect(engine.armBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("plans from where the song has got to once the stems are here", async () => {
+    const prepared = blend.prepareBlend();
+    await until(() => fs.downloads.length > 0);
+    // Past the mix-out point the first plan chose, at 100 seconds.
+    state.player.progressSnapshot = { position: 120, duration: 200 };
+    await finishStemDownloads();
+    await prepared;
+
+    const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
+    expect(sent.recipe.kind).toBe("crossfade");
+    expect(sent.recipe.outgoingStartSec).toBeGreaterThan(120);
   });
 
   it("waits for the next track's file, then arms", async () => {
@@ -323,6 +392,24 @@ describe("leaving Blend disarmed", () => {
   it.each([
     ["Blend is off", () => settings.setPlaybackSettings({ blend: false })],
     ["casting", () => (state.player.casting = true)],
+    ["paused", () => (state.player.playbackState = "paused")],
+    ["the player sleeps at the song's end", () => sleepTimer.sleepAtSongEnd()],
+    [
+      "the player sleeps at the end of an album that ends here",
+      () => {
+        state.player.queueAlbumContext = {
+          albumTitle: "Album",
+          artistName: "Artist",
+          coverPath: null,
+          artworkUrl: null,
+          albumMbid: null,
+          artistMbid: null,
+          albumRef: "1",
+        } as typeof state.player.queueAlbumContext;
+        state.player.queueOrder = [track("9"), A, { ...B, autoplay: true }];
+        sleepTimer.sleepAtSourceEnd();
+      },
+    ],
     ["repeat is one", () => (state.player.repeatMode = "one")],
     ["the server lacks it", () => serverListsFeature.mockReturnValue(false)],
     ["nothing follows", () => (state.player.queueOrder = [A])],
@@ -369,5 +456,52 @@ describe("following the switch", () => {
     settings.setPlaybackSettings({ blend: true });
     expect(engine.setBlendEnabled).toHaveBeenLastCalledWith(true);
     expect(engine.cancelBlend).toHaveBeenCalled();
+  });
+
+  it("prepares again as a sleep timer that holds it off is turned off", async () => {
+    blend.wireBlend();
+    await settings.playbackSettingsReady();
+    await finishStemDownloads();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    engine.armBlend.mockClear();
+
+    sleepTimer.sleepAtSongEnd();
+    await until(() => false);
+    expect(engine.armBlend).not.toHaveBeenCalled();
+
+    sleepTimer.turnOffSleepTimer();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    expect(engine.armBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("prepares again once the engine loads the next track anew", async () => {
+    blend.wireBlend();
+    await settings.playbackSettingsReady();
+    await finishStemDownloads();
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    engine.armBlend.mockClear();
+    const [updated] = onEngineTracksUpdated.mock.calls[0];
+
+    updated(["10", "12"]);
+    await until(() => false);
+    expect(engine.armBlend).not.toHaveBeenCalled();
+
+    updated(["11"]);
+    await until(() => engine.armBlend.mock.calls.length > 0);
+    expect(engine.armBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the overlap for a new plan after a seek", async () => {
+    engine.armBlend.mockResolvedValue(true);
+    const first = blend.prepareBlend();
+    await finishStemDownloads();
+    await first;
+    engine.armBlend.mockClear();
+
+    state.player.progressSnapshot = { position: 110, duration: 200 };
+    await blend.replanBlend();
+
+    const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
+    expect(sent.recipe.outgoingStartSec).toBeGreaterThan(110);
   });
 });

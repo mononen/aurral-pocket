@@ -58,6 +58,8 @@ extension TrackPlayerCore {
   /// The length to report for `item`. A converted stream reads as live, and its own length runs
   /// from where it restarted, so it reports its track's. NaN while unknown.
   func trackDurationSeconds(of item: AVPlayerItem) -> Double {
+    // A Blend's handoff item holds only the end of its track, from `streamOffset` on.
+    if item.isBlendHandoff { return item.readyDurationSeconds + item.streamOffset }
     if let track = getCurrentTrack(), track.id == item.trackId, track.duration > 0,
       seeksByTimeOffset(track)
     {
@@ -78,7 +80,7 @@ extension TrackPlayerCore {
 
   /// The current item and its track, when it plays a converted stream.
   private func currentStream() -> (item: AVPlayerItem, track: TrackItem)? {
-    guard !isCasting, let item = player?.currentItem, let id = item.trackId,
+    guard !isCasting, let item = player?.currentItem, !item.isBlendHandoff, let id = item.trackId,
       let track = findTrackById(id), seeksByTimeOffset(track)
     else { return nil }
     return (item, track)
@@ -230,7 +232,7 @@ extension TrackPlayerCore {
   }
 
   /// The lock screen counts on from the elapsed time it was last given.
-  private func showElapsed(_ position: Double) {
+  func showElapsed(_ position: Double) {
     let rate = Double(player?.rate ?? 0)
     DispatchQueue.main.async {
       guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }

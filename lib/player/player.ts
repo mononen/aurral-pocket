@@ -78,6 +78,7 @@ import {
   isResolvedStream,
   switchToLocalFiles,
   toEngineTrack,
+  updateEngineTracks,
   updatePrefetchWindow,
   waitsForSource,
   withCurrentToken,
@@ -97,7 +98,7 @@ import {
   resendVolume,
   wireLevelling,
 } from "@/lib/player/levelling";
-import { prepareBlend, wireBlend } from "@/lib/player/blend";
+import { prepareBlend, replanBlend, wireBlend } from "@/lib/player/blend";
 import {
   answerCastUrls,
   moveCast,
@@ -1033,7 +1034,7 @@ function withdrawStream(entryId: string): void {
     )
       return;
     const source = toEngineTrack(item);
-    if (source.url !== url) await TrackPlayer.updateTracks([source]);
+    if (source.url !== url) await updateEngineTracks([source]);
   });
 }
 
@@ -1089,7 +1090,7 @@ async function resolveEngineTracks(tracks: TrackItem[]): Promise<void> {
         }
         player.streamed = { entryId: track.id, url: resolved.url };
       }
-      await TrackPlayer.updateTracks([resolved]);
+      await updateEngineTracks([resolved]);
       // Replacing the current item's source can leave its track ID unchanged.
       if (playlist === player.currentPlaylistId) {
         showSourceOf(resolved);
@@ -1142,7 +1143,7 @@ function prepareNextPreview(): void {
         return;
       }
       const ready = toEngineTrack(item);
-      if (ready.url !== "") await TrackPlayer.updateTracks([ready]);
+      if (ready.url !== "") await updateEngineTracks([ready]);
     });
   });
 }
@@ -1502,7 +1503,7 @@ export function setQueuedAlbumCovers(
     mapQueuedTracks(withCover);
     // The URLs are unchanged, so the engine treats this as a metadata edit: the
     // playing track carries on, and the lock screen picks up its new image.
-    await TrackPlayer.updateTracks(updates.map(heldEngineTrack));
+    await updateEngineTracks(updates.map(heldEngineTrack));
   });
 }
 
@@ -1700,7 +1701,7 @@ async function seekHere(positionSeconds: number): Promise<void> {
       : null;
   await TrackPlayer.seek(positionSeconds);
   persistQueue(positionSeconds);
-  void prepareBlend();
+  void replanBlend();
 }
 
 /**
@@ -2832,7 +2833,7 @@ async function rebuildQueue({
 export function refreshQueueHeaders(): Promise<void> {
   return inTurn(async () => {
     if (!player.currentPlaylistId || player.queueOrder.length === 0) return;
-    await TrackPlayer.updateTracks(player.queueOrder.map(heldEngineTrack));
+    await updateEngineTracks(player.queueOrder.map(heldEngineTrack));
   });
 }
 
@@ -2960,17 +2961,8 @@ function wireEngineEvents(): void {
     void prepareBlend();
   });
   onMeteredChange(refreshTranscoding);
-  const followFiles = (trackIds: string[]) => {
-    const shown = player.displayedTrack;
-    const after = shown && trackAfter(shown);
-    // Updating the next track in the engine disarms a Blend into it.
-    const nextChanged = after !== null && trackIds.includes(after.id);
-    void followCachedFiles(trackIds).then(() => {
-      if (nextChanged) void prepareBlend();
-    });
-  };
-  onCachedFilesChange(followFiles);
-  onSavedFilesChange(followFiles);
+  onCachedFilesChange(followCachedFiles);
+  onSavedFilesChange(followCachedFiles);
   setStreamAheadReader(playingStreamAhead);
   // Read early, so an offline start knows which tracks are on the phone.
   void audioCacheReady();
@@ -3140,6 +3132,13 @@ function wireEngineEvents(): void {
     const seeked = isManuallySeeked === true;
     // Read before this report replaces the last position.
     const looped = hasLooped(position, seeked);
+    // The engine drops its Blend at a seek, as from the lock screen. It flags
+    // reports that didn't move too.
+    const jumped =
+      seeked &&
+      player.lastProgress !== null &&
+      Math.abs(position - player.lastProgress.position) >
+        RESUME_TOLERANCE_SECONDS;
     if (looped) levelFromTheTop();
     const entry = queueEntryId(track);
     if (seeked || looped || player.playingFrom?.entryId !== entry) {
@@ -3164,6 +3163,7 @@ function wireEngineEvents(): void {
     const progress = { track, position, duration, seeked };
     player.lastProgress = progress;
     if (seeked) publishSeekHere();
+    if (jumped) void replanBlend();
     if (looped) {
       trackStartedListeners.emit(track);
     }
@@ -3195,6 +3195,8 @@ function wireEngineEvents(): void {
       // iOS gives no reason for a pause from the lock screen, nor for the one
       // between two songs.
       if (state === "paused" && !isAtTrackEnd()) player.wantsPlay = false;
+      const startsPlaying =
+        state === "playing" && player.playbackState !== "playing";
       player.playbackState = state;
       if (state === "playing") player.stoppedToSleep = false;
       if (player.playbackHoldCount > 0 && isPlaybackActive()) {
@@ -3225,6 +3227,8 @@ function wireEngineEvents(): void {
       publishPlaybackState();
       playbackStateChangeListeners.emit(state);
       updatePrefetchWindow();
+      // The engine drops its Blend at a pause, and arms none until a track plays.
+      if (startsPlaying) void prepareBlend();
       if (state === "playing") topUpQueue();
       // Other devices pick up from a pause, so it's saved with where it stopped.
       else if (state !== "buffering") persistQueue();
@@ -3337,6 +3341,7 @@ function followCast(nowCasting: boolean): void {
   // The phone still has the volume from before the move.
   resendVolume();
   updatePrefetchWindow();
+  void prepareBlend();
 }
 
 /** The track shown takes on the source the engine now has for it. */

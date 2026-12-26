@@ -23,13 +23,8 @@ extension TrackPlayerCore {
     EqualizerCore.shared.addOnEnabledChangeListener { [weak self] enabled in
       self?.playerQueue.async {
         guard let self, let player = self.player else { return }
-        for item in player.items() {
-          if enabled {
-            EqualizerCore.shared.applyAudioMix(to: item)
-          } else {
-            item.audioMix = nil
-          }
-        }
+        // Off clears the tap too, unless Blend uses it
+        for item in player.items() { EqualizerCore.shared.applyAudioMix(to: item) }
         NitroPlayerLogger.log("TrackPlayerCore",
           "🎛️ EQ toggled \(enabled ? "ON" : "OFF") — updated \(player.items().count) items for pipeline consistency")
       }
@@ -224,7 +219,7 @@ extension TrackPlayerCore {
     if currentRepeatMode == .track && !finishedWasRemoved {
       if player?.currentItem == nil || player?.currentItem === finishedItem {
         NitroPlayerLogger.log("TrackPlayerCore", "🔁 TRACK repeat — no queued copy, seeking to zero")
-        if !seekStream(to: 0) { player?.seek(to: .zero) }
+        if !seekBlendHandoff(to: 0), !seekStream(to: 0) { player?.seek(to: .zero) }
         if !sleeps { player?.rate = Float(currentPlaybackSpeed) }
       }
       return  // do not remove temp tracks, do not notify track change (same track looping)
@@ -267,6 +262,7 @@ extension TrackPlayerCore {
     else { return }
     playerQueue.async { [weak self] in
       guard let self else { return }
+      if self.player?.currentItem === item { BlendCore.shared.cancel(restoreQueue: true) }
       NitroPlayerLogger.log("TrackPlayerCore", "❌ Playback failed - \(error)")
       let nsError = error as NSError
       NitroPlayerLogger.note(
@@ -460,6 +456,7 @@ extension TrackPlayerCore {
   }
 
   func currentItemDidChange() {
+    BlendCore.shared.currentItemDidChange()
     LevelBoost.shared.play(trackId: player?.currentItem?.trackId)
     // Clear old item observers
     currentItemObservers.removeAll()

@@ -325,6 +325,38 @@ namespace margelo::nitro::nitroplayer {
       auto __value = std::move(__result.value());
       return __value;
     }
+    inline std::shared_ptr<Promise<void>> setBlendEnabled(bool enabled) override {
+      auto __result = _swiftPart.setBlendEnabled(std::forward<decltype(enabled)>(enabled));
+      if (__result.hasError()) [[unlikely]] {
+        std::rethrow_exception(__result.error());
+      }
+      auto __value = std::move(__result.value());
+      return __value;
+    }
+    inline std::shared_ptr<Promise<bool>> armBlend(const std::string& planJson) override {
+      auto __result = _swiftPart.armBlend(planJson);
+      if (__result.hasError()) [[unlikely]] {
+        std::rethrow_exception(__result.error());
+      }
+      auto __value = std::move(__result.value());
+      return __value;
+    }
+    inline std::shared_ptr<Promise<void>> cancelBlend() override {
+      auto __result = _swiftPart.cancelBlend();
+      if (__result.hasError()) [[unlikely]] {
+        std::rethrow_exception(__result.error());
+      }
+      auto __value = std::move(__result.value());
+      return __value;
+    }
+    inline std::shared_ptr<Promise<double>> measureBlendAlignment(const std::string& filesJson) override {
+      auto __result = _swiftPart.measureBlendAlignment(filesJson);
+      if (__result.hasError()) [[unlikely]] {
+        std::rethrow_exception(__result.error());
+      }
+      auto __value = std::move(__result.value());
+      return __value;
+    }
     inline std::shared_ptr<Promise<void>> sleepAfter(double seconds, double fadeSeconds) override {
       auto __result = _swiftPart.sleepAfter(std::forward<decltype(seconds)>(seconds), std::forward<decltype(fadeSeconds)>(fadeSeconds));
       if (__result.hasError()) [[unlikely]] {

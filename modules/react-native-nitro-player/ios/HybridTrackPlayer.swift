@@ -96,6 +96,36 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
     enqueue { LevelBoost.shared.setBoosts(boosts) }
   }
 
+  // MARK: - Blend
+
+  func setBlendEnabled(enabled: Bool) throws -> Promise<Void> {
+    enqueue { BlendCore.shared.setEnabled(enabled) }
+  }
+
+  func armBlend(planJson: String) throws -> Promise<Bool> {
+    // Resolved once the transition is rendered, so not through `enqueue`
+    let promise = Promise<Bool>()
+    core.playerQueue.async {
+      BlendCore.shared.arm(planJson: planJson) { promise.resolve(withResult: $0) }
+    }
+    return promise
+  }
+
+  func cancelBlend() throws -> Promise<Void> {
+    enqueue { BlendCore.shared.cancel(restoreQueue: true) }
+  }
+
+  func measureBlendAlignment(filesJson: String) throws -> Promise<Double> {
+    let promise = Promise<Double>()
+    BlendCore.shared.measureAlignment(filesJson: filesJson) { result in
+      switch result {
+      case .success(let lag): promise.resolve(withResult: lag)
+      case .failure(let error): promise.reject(withError: error)
+      }
+    }
+    return promise
+  }
+
   // MARK: - Sleep timer
 
   func sleepAfter(seconds: Double, fadeSeconds: Double) throws -> Promise<Void> {

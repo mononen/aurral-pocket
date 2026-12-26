@@ -31,6 +31,7 @@ extension TrackPlayerCore {
     sleepStop = stop
     sleepFade = fade
     player?.volume = appVolume
+    if sleepsAtEnd(of: player?.currentItem) { BlendCore.shared.cancel(restoreQueue: true) }
     updateActionAtItemEnd()
     castManager?.setSleepStop(stop)
     sleepTick()

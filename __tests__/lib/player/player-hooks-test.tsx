@@ -129,6 +129,34 @@ describe("useCurrentTrack", () => {
   });
 });
 
+// Each call that prepares a Blend first has the engine drop the last one.
+describe("a Blend the engine dropped by itself", () => {
+  beforeEach(async () => {
+    await act(async () => {
+      engine.trackChange({ ...clip, id: "42" }, "user_action");
+      engine.stateChange("playing", undefined);
+      engine.progress(10, 240, false);
+    });
+    player.cancelBlend.mockClear();
+  });
+
+  it("is prepared again after a pause", async () => {
+    await act(async () => engine.stateChange("paused", undefined));
+    expect(player.cancelBlend).not.toHaveBeenCalled();
+
+    await act(async () => engine.stateChange("playing", undefined));
+    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+  });
+
+  it("is prepared again after a seek from the lock screen, but not after a flagged report that didn't move", async () => {
+    await act(async () => engine.progress(90, 240, true));
+    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+
+    await act(async () => engine.progress(90.5, 240, true));
+    expect(player.cancelBlend).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("usePlaybackState", () => {
   it("follows the engine's state events", async () => {
     const { result } = await renderHook(usePlaybackState);

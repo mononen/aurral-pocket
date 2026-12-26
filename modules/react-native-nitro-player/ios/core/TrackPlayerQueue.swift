@@ -200,6 +200,7 @@ extension TrackPlayerCore {
   func skipToIndexInternal(index: Int) -> Bool {
     let actualQueue = getActualQueueInternal()
     guard index >= 0 && index < actualQueue.count else { return false }
+    BlendCore.shared.cancel(restoreQueue: true)
 
     // Calculate queue section boundaries using effective sizes
     // (reduced by 1 when current track is from that temp list)
@@ -224,7 +225,7 @@ extension TrackPlayerCore {
 
     // Case 2: Target is current - seek to beginning
     if index == currentPos {
-      if !seekStream(to: 0) { player?.seek(to: .zero) }
+      if !seekBlendHandoff(to: 0), !seekStream(to: 0) { player?.seek(to: .zero) }
       return true
     }
 

@@ -102,20 +102,22 @@ class EqualizerCore {
 
   // MARK: - Audio Mix Creation for AVPlayerItem
 
-  /// Applies the equalizer's tap to the item, or clears it while the equalizer is off.
+  /// Applies the tap to the item, or clears it while neither the equalizer nor Blend uses it.
   ///
   /// One tap serves every item. AVQueuePlayer runs an item with a tap of its own through a
   /// pipeline of its own, and starts the next only once the last has drained: about a second of
   /// silence at each track change. The mix goes on as the item is made, without loading its
   /// tracks, as a mix set on an item already queued rebuilds the pipeline.
   func applyAudioMix(to playerItem: AVPlayerItem) {
-    guard isEqualizerEnabled, let sharedTap else {
+    guard isEqualizerEnabled || BlendCore.shared.enabled, let sharedTap else {
       // Ensure no stale tap remains from a previous enable/disable cycle
       if playerItem.audioMix != nil {
         playerItem.audioMix = nil
       }
       return
     }
+    // Set again, the same tap would rebuild the pipeline of an item already queued.
+    guard playerItem.audioMix == nil else { return }
     let inputParams = AVMutableAudioMixInputParameters()
     // An audio file's track is 1, unless its tracks are already loaded and say otherwise.
     var keyError: NSError?
@@ -555,6 +557,7 @@ private func tapPrepareCallback(
   context.updateCoefficients()
   context.resetFilterStates()
   context.boost.prepare(maxFrames: Int(maxFrames), sampleRate: processingFormat.pointee.mSampleRate)
+  BlendCore.shared.tapPrepared(processingFormat.pointee)
 
     NitroPlayerLogger.log("EqualizerCore", "🎛️ Tap prepared - sampleRate: \(context.sampleRate), channels: \(context.channelCount)")
 }
@@ -593,8 +596,11 @@ private func tapProcessCallback(
     return
   }
 
-  // A turned-up track goes through the limiter after the equalizer.
   let bufferList = UnsafeMutableAudioBufferListPointer(bufferListInOut)
+  // A Blend is mixed in first: the equalizer and the boost act on what plays.
+  BlendCore.shared.process(bufferList, frames: Int(numberFramesOut.pointee), sourceRange: sourceRange)
+
+  // A turned-up track goes through the limiter after the equalizer.
   defer {
     context.boost.process(
       bufferList, frames: Int(numberFramesOut.pointee), sourceStart: sourceRange.start.seconds)

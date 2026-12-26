@@ -179,6 +179,22 @@ abstract class HybridTrackPlayerSpec: HybridObject() {
   
   @DoNotStrip
   @Keep
+  abstract fun setBlendEnabled(enabled: Boolean): Promise<Unit>
+  
+  @DoNotStrip
+  @Keep
+  abstract fun armBlend(planJson: String): Promise<Boolean>
+  
+  @DoNotStrip
+  @Keep
+  abstract fun cancelBlend(): Promise<Unit>
+  
+  @DoNotStrip
+  @Keep
+  abstract fun measureBlendAlignment(filesJson: String): Promise<Double>
+  
+  @DoNotStrip
+  @Keep
   abstract fun sleepAfter(seconds: Double, fadeSeconds: Double): Promise<Unit>
   
   @DoNotStrip

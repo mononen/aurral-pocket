@@ -598,6 +598,16 @@ async function streamAhead(): Promise<number> {
   }
 }
 
+/**
+ * Waits until the playing song's stream has enough ahead for another download
+ * beside it, or until `signal` aborts.
+ */
+export async function streamHasRoom(signal: AbortSignal): Promise<void> {
+  while (!signal.aborted && (await streamAhead()) < BUFFER_TO_FETCH_S) {
+    await delay(BUFFER_CHECK_MS);
+  }
+}
+
 /** Moves the track to the back of the eviction order. */
 export function markPlayed(trackId: string): void {
   const file = snapshot.files[trackId];

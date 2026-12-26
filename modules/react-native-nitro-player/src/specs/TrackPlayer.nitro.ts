@@ -162,6 +162,23 @@ export interface TrackPlayer extends HybridObject<{
    */
   setTrackBoosts(boosts: Record<string, number>): Promise<void>
 
+  /** iOS only. Lets the audio tap mix a prepared transition. Off by default; a no-op on Android. */
+  setBlendEnabled(enabled: boolean): Promise<void>
+  /**
+   * iOS only. Pre-renders a transition from the current track into the next queued one.
+   * `planJson` is `{ outgoingId, incomingId, recipe, incomingLevelScale, files }`; file values are
+   * local paths. Resolves true once armed, false when the plan cannot be armed (also always on
+   * Android). A seek, a skip, a pause, a queue change, a new output or a Cast session drops it.
+   */
+  armBlend(planJson: string): Promise<boolean>
+  /** iOS only. Drops any armed or rendered transition and restores the plain next item. */
+  cancelBlend(): Promise<void>
+  /**
+   * iOS only. `filesJson` is `{ original, vocals, drums }` local paths. Resolves the lag, in
+   * frames, between the original and vocals + drums; -1 on Android.
+   */
+  measureBlendAlignment(filesJson: string): Promise<number>
+
   /**
    * Fades out over the last `fadeSeconds` and pauses `seconds` from now, or at the end of the track
    * playing then while an iPhone casts. Runs on while paused. Replaces the last sleep timer.

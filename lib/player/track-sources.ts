@@ -21,6 +21,7 @@ import {
   setPrefetchWindow,
   type PrefetchTrack,
 } from "@/lib/offline/audio-cache";
+import { createListeners } from "@/lib/listeners";
 import { isMetered, isOffline } from "@/lib/offline/network";
 import {
   isSavedFilePath,
@@ -414,6 +415,24 @@ export function asPlayerTrack(engineTrack: TrackItem): PlayerTrack {
   };
 }
 
+const engineTracksUpdatedListeners = createListeners<[entryIds: string[]]>();
+
+/**
+ * Hear which queue entries the engine was given again. It loads the ones it
+ * isn't playing anew. Returns unsubscribe.
+ */
+export function onEngineTracksUpdated(
+  listener: (entryIds: string[]) => void,
+): () => void {
+  return engineTracksUpdatedListeners.add(listener);
+}
+
+/** Gives the engine queued tracks again, with their source or details changed. */
+export async function updateEngineTracks(tracks: TrackItem[]): Promise<void> {
+  await TrackPlayer.updateTracks(tracks);
+  engineTracksUpdatedListeners.emit(tracks.map((track) => track.id));
+}
+
 /**
  * A track saved after its queue was built still streams. When the connection
  * goes, the queue's saved tracks move to their files. The engine keeps the
@@ -428,7 +447,7 @@ export function switchToLocalFiles(): void {
         localFilePath(item) !== null,
     );
     if (local.length === 0) return;
-    await TrackPlayer.updateTracks(local.map(toEngineTrack));
+    await updateEngineTracks(local.map(toEngineTrack));
   });
 }
 
@@ -437,9 +456,9 @@ export function switchToLocalFiles(): void {
  * was evicted or cleared goes back to its stream. The engine keeps the track
  * it's playing as it is.
  */
-export function followCachedFiles(trackIds: string[]): Promise<void> {
+export function followCachedFiles(trackIds: string[]): void {
   const changed = new Set(trackIds);
-  return inTurn(async () => {
+  void inTurn(async () => {
     if (!player.currentPlaylistId || !player.queueAlbumContext) return;
     const items = player.queueOrder.filter(
       (item) =>
@@ -447,7 +466,7 @@ export function followCachedFiles(trackIds: string[]): Promise<void> {
         queueEntryId(item) !== entryIdOf(player.displayedTrack),
     );
     if (items.length === 0) return;
-    await TrackPlayer.updateTracks(items.map(toEngineTrack));
+    await updateEngineTracks(items.map(toEngineTrack));
   });
 }
 
@@ -474,7 +493,7 @@ export function refreshTranscoding(): void {
         before[index] !== qualityOf(item),
     );
     if (changed.length) {
-      await TrackPlayer.updateTracks(changed.map(toEngineTrack));
+      await updateEngineTracks(changed.map(toEngineTrack));
       updatePrefetchWindow();
     }
   });

@@ -108,8 +108,8 @@ function aimAtSourceEnd(): void {
       : entryIdOf(player.queueOrder[endIndex - 1] ?? null);
   if (stopAfter === null) return;
   if (stopAfter !== stopAfterEntryId) {
-    start({ until: source }, TrackPlayer.sleepAtTrackEnd(stopAfter));
     stopAfterEntryId = stopAfter;
+    start({ until: source }, TrackPlayer.sleepAtTrackEnd(stopAfter));
   } else if (timer?.until !== source) {
     setTimer({ until: source });
     stopAfterEntryId = stopAfter;
@@ -123,6 +123,15 @@ export function followQueueToSleep(): void {
   if (player.standIn || player.queueOrder.length === 0) return;
   aimAtSourceEnd();
 }
+
+/** Whether the timer stops the player at the end of this queue entry. */
+export function sleepsAtEndOf(entryId: string): boolean {
+  if (!timer || timer.until === "time") return false;
+  return timer.until === "song" || stopAfterEntryId === entryId;
+}
+
+/** Hear the timer being set, moved or turned off. Returns unsubscribe. */
+export const onSleepTimerChange = listeners.add;
 
 /** The engine's timer ended, just before it reports the pause it brings. */
 export function sleepTimerEnded(): void {

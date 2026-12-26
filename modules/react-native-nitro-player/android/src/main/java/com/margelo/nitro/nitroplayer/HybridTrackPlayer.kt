@@ -99,6 +99,15 @@ class HybridTrackPlayer : HybridTrackPlayerSpec() {
 
     override fun setTrackBoosts(boosts: Map<String, Double>): Promise<Unit> = enqueue { core.setTrackBoostsOnQueue(boosts) }
 
+    // Blend is iOS-only; these exist to satisfy the shared spec.
+    override fun setBlendEnabled(enabled: Boolean): Promise<Unit> = enqueue { }
+
+    override fun armBlend(planJson: String): Promise<Boolean> = enqueue { false }
+
+    override fun cancelBlend(): Promise<Unit> = enqueue { }
+
+    override fun measureBlendAlignment(filesJson: String): Promise<Double> = enqueue { -1.0 }
+
     override fun sleepAfter(
         seconds: Double,
         fadeSeconds: Double,

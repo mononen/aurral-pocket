@@ -1,15 +1,19 @@
 import { TrackPlayer } from "react-native-nitro-player";
 import { Directory, File, Paths } from "expo-file-system";
 import { IS_IOS } from "@/constants/platform";
-import { buildAuthenticatedUrl, getServerUrl } from "@/lib/api/client";
+import {
+  buildAuthenticatedUrl,
+  customHeadersFor,
+  getServerUrl,
+} from "@/lib/api/client";
 import { getMixInfo, type MixInfo } from "@/lib/api/mix";
 import {
   planTransition,
   type TrackMix,
   type TransitionRecipe,
 } from "@/lib/automix/planner";
-import { onCachedFilesChange } from "@/lib/offline/audio-cache";
-import { enginePath } from "@/lib/offline/download";
+import { onCachedFilesChange, streamHasRoom } from "@/lib/offline/audio-cache";
+import { downloadHold, enginePath } from "@/lib/offline/download";
 import { levelFor } from "@/lib/player/levelling";
 import {
   getPlaybackSettings,
@@ -23,18 +27,23 @@ import {
   player,
   trackAfter,
 } from "@/lib/player/player-state";
+import { onSleepTimerChange, sleepsAtEndOf } from "@/lib/player/sleep-timer";
 import {
   libraryIdsOf,
   queueEntryId,
   type PlayerTrack,
 } from "@/lib/player/track-item";
-import { localFilePath, transcodeFor } from "@/lib/player/track-sources";
+import {
+  localFilePath,
+  onEngineTracksUpdated,
+  transcodeFor,
+} from "@/lib/player/track-sources";
 import { serverListsFeature } from "@/lib/server-health";
 
 /*
  * Blend. Near a track's end, when Aurral has analyzed it and the next track,
  * the engine is armed with a plan to mix the two. The engine renders it from
- * files on the phone. Nothing here runs a transition: a skip or a seek
+ * files on the phone. Nothing here runs a transition: a skip, a seek or a pause
  * cancels it in the engine, and the next call here arms it again.
  */
 
@@ -94,10 +103,17 @@ function stemDirectory(mediaFileId: number): Directory {
   return new Directory(Paths.cache, "blend", String(mediaFileId));
 }
 
-/** Fetches a stem unless the phone has it. Resolves with its path. */
+/** Stem downloads under way, by file, which outlive the call that started them. */
+const stemDownloads = new Map<string, Promise<void>>();
+
+/**
+ * Fetches a stem unless the phone has it, once the playing song's stream can
+ * spare the connection. Resolves with its path.
+ */
 async function fetchStem(
   info: MixInfo,
   stem: "vocals" | "drums",
+  signal: AbortSignal,
 ): Promise<string> {
   const { codec, vocalsUrl, drumsUrl } = info.stems!;
   const directory = stemDirectory(info.mediaFileId);
@@ -106,7 +122,28 @@ async function fetchStem(
     `${stem}.${codec === "aac" ? "m4a" : "flac"}`,
   );
   if (file.exists) return enginePath(file);
-  const url = buildAuthenticatedUrl(stem === "vocals" ? vocalsUrl : drumsUrl);
+  if (downloadHold() !== null) throw new Error("Downloads are on hold");
+  await streamHasRoom(signal);
+  if (signal.aborted) throw new Error("Passed over");
+  let download = stemDownloads.get(file.uri);
+  if (!download) {
+    download = downloadStem(
+      directory,
+      file,
+      stem === "vocals" ? vocalsUrl : drumsUrl,
+    ).finally(() => stemDownloads.delete(file.uri));
+    stemDownloads.set(file.uri, download);
+  }
+  await download;
+  return enginePath(file);
+}
+
+async function downloadStem(
+  directory: Directory,
+  file: File,
+  path: string,
+): Promise<void> {
+  const url = buildAuthenticatedUrl(path);
   if (!url) throw new Error("No session");
   directory.create({ intermediates: true, idempotent: true });
   // A download that stops half way must not look like a stem later.
@@ -114,6 +151,7 @@ async function fetchStem(
   try {
     if (partial.exists) partial.delete();
     const downloaded = await File.createDownloadTask(url, partial, {
+      headers: customHeadersFor(url),
       sessionType: "foreground",
     }).downloadAsync();
     if (!downloaded) throw new Error("Stem download stopped");
@@ -122,7 +160,6 @@ async function fetchStem(
     if (partial.exists) partial.delete();
     throw error;
   }
-  return enginePath(file);
 }
 
 /** Deletes the oldest stems until the folder fits, never one in `keep`. */
@@ -186,6 +223,7 @@ export async function prepareBlend(): Promise<void> {
   if (
     !getPlaybackSettings().blend ||
     !IS_IOS ||
+    player.playbackState !== "playing" ||
     player.casting ||
     player.repeatMode === "one" ||
     !serverListsFeature("automix") ||
@@ -193,6 +231,7 @@ export async function prepareBlend(): Promise<void> {
     !incoming ||
     outgoing.isPreview ||
     incoming.isPreview ||
+    sleepsAtEndOf(queueEntryId(outgoing)) ||
     !libraryIdsOf(outgoing.streamPath) ||
     !libraryIdsOf(incoming.streamPath)
   ) {
@@ -244,27 +283,26 @@ export async function prepareBlend(): Promise<void> {
     if (recipe.kind === "gapless") return;
     const files: Record<string, string> = { incoming: incomingFile };
     if (recipe.usesStems) {
+      const stems: Record<string, string> = {};
       try {
-        const [outgoingVocals, outgoingDrums, incomingVocals, incomingDrums] =
-          await Promise.all([
-            fetchStem(outgoingInfo, "vocals"),
-            fetchStem(outgoingInfo, "drums"),
-            fetchStem(incomingInfo, "vocals"),
-            fetchStem(incomingInfo, "drums"),
-          ]);
-        Object.assign(files, {
-          outgoingVocals,
-          outgoingDrums,
-          incomingVocals,
-          incomingDrums,
-        });
+        // One at a time, each once the stream has room for it.
+        for (const [layer, info, stem] of [
+          ["outgoingVocals", outgoingInfo, "vocals"],
+          ["outgoingDrums", outgoingInfo, "drums"],
+          ["incomingVocals", incomingInfo, "vocals"],
+          ["incomingDrums", incomingInfo, "drums"],
+        ] as const) {
+          stems[layer] = await fetchStem(info, stem, signal);
+        }
+        Object.assign(files, stems);
         trimStemCache(new Set(Object.values(files)));
       } catch {
-        if (stale()) return;
-        recipe = plan(false);
-        if (recipe.kind === "gapless") return;
+        // The whole tracks blend without their stems.
       }
       if (stale()) return;
+      // The song played on during the downloads.
+      recipe = plan(files.outgoingVocals !== undefined);
+      if (recipe.kind === "gapless") return;
     }
 
     const armed = await TrackPlayer.armBlend(
@@ -288,7 +326,13 @@ export async function prepareBlend(): Promise<void> {
   }
 }
 
-/** Follow the Blend switch. Called once. */
+/** Prepares a Blend anew after a change the engine drops the last one at. */
+export function replanBlend(): Promise<void> {
+  armedPlan = null;
+  return prepareBlend();
+}
+
+/** Follow what a Blend depends on outside the queue. Called once. */
 export function wireBlend(): void {
   let sent: boolean | null = null;
   const send = (blend: boolean) => {
@@ -305,6 +349,11 @@ export function wireBlend(): void {
     blend = next.blend;
     send(blend);
     void prepareBlend();
+  });
+  onSleepTimerChange(() => void prepareBlend());
+  onEngineTracksUpdated((entryIds) => {
+    const next = player.displayedTrack && trackAfter(player.displayedTrack);
+    if (next && entryIds.includes(queueEntryId(next))) void replanBlend();
   });
   void playbackSettingsReady().then(() => {
     blend = getPlaybackSettings().blend;

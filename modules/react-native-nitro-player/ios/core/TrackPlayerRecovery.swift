@@ -30,6 +30,7 @@ extension TrackPlayerCore {
       NitroPlayerLogger.log("TrackPlayerCore", "⚠️ Failed item is not the current item — ignoring")
       return
     }
+    BlendCore.shared.cancel(restoreQueue: true)
     guard let trackId = item.trackId, let track = findTrackById(trackId) else {
       NitroPlayerLogger.log("TrackPlayerCore", "❌ Failed item has no recoverable track — stopping")
       isRecoveringFromStall = false
@@ -179,6 +180,7 @@ extension TrackPlayerCore {
     currentItemObservers.removeAll()
     detachMetadataOutput()
     for keyPath in Self.observedPlayerKeyPaths { old.removeObserver(self, forKeyPath: keyPath) }
+    BlendCore.shared.cancel(restoreQueue: false)
     old.removeAllItems()
     // Assets loaded through the dead media server are unusable as well
     for asset in preloadedAssets.values { asset.cancelLoading() }
@@ -332,7 +334,10 @@ extension TrackPlayerCore {
       NitroPlayerLogger.note("interruption began")
       // The system has paused playback. Flag the interruption so network/stall
       // recovery does not fight it by resuming mid-interruption.
-      playerQueue.async { [weak self] in self?.isInterrupted = true }
+      playerQueue.async { [weak self] in
+        self?.isInterrupted = true
+        BlendCore.shared.cancel(restoreQueue: true)
+      }
     case .ended:
       let options: AVAudioSession.InterruptionOptions =
         (info[AVAudioSessionInterruptionOptionKey] as? UInt).map { .init(rawValue: $0) } ?? []
@@ -371,6 +376,11 @@ extension TrackPlayerCore {
     NitroPlayerLogger.log("TrackPlayerCore", "🎧 Audio route changed — reason: \(reason.rawValue)")
     if reason == .oldDeviceUnavailable {
       playerQueue.async { [weak self] in self?.pauseInternal() }
+    }
+    // AirPlay or another output took over, which can restart the tap
+    let previous = info[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+    if previous?.outputs.map(\.uid) != AVAudioSession.sharedInstance().currentRoute.outputs.map(\.uid) {
+      playerQueue.async { BlendCore.shared.cancel(restoreQueue: true) }
     }
   }
 }

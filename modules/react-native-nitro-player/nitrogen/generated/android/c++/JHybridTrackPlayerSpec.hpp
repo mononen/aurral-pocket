@@ -81,6 +81,10 @@ namespace margelo::nitro::nitroplayer {
     void onNotificationButtonPress(const std::function<void(const std::string& /* buttonId */, const TrackItem& /* track */, const NotificationButtonEvent& /* event */)>& callback) override;
     std::shared_ptr<Promise<void>> setVolume(double volume) override;
     std::shared_ptr<Promise<void>> setTrackBoosts(const std::unordered_map<std::string, double>& boosts) override;
+    std::shared_ptr<Promise<void>> setBlendEnabled(bool enabled) override;
+    std::shared_ptr<Promise<bool>> armBlend(const std::string& planJson) override;
+    std::shared_ptr<Promise<void>> cancelBlend() override;
+    std::shared_ptr<Promise<double>> measureBlendAlignment(const std::string& filesJson) override;
     std::shared_ptr<Promise<void>> sleepAfter(double seconds, double fadeSeconds) override;
     std::shared_ptr<Promise<void>> sleepAtTrackEnd(const std::optional<std::string>& trackId) override;
     std::shared_ptr<Promise<void>> clearSleepTimer() override;

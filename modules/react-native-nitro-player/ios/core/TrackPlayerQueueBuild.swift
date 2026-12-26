@@ -41,6 +41,7 @@ extension TrackPlayerCore {
 
   /// Removes every item from the player, cancelling their asset loads first.
   func removeAllItemsCancellingLoads(_ player: AVQueuePlayer) {
+    BlendCore.shared.cancel(restoreQueue: false)
     for item in player.items() { cancelLoading(of: item) }
     player.removeAllItems()
   }
@@ -309,6 +310,7 @@ extension TrackPlayerCore {
     }
 
     guard let player = self.player else { return }
+    defer { BlendCore.shared.queueDidChange() }
 
     let currentItem = player.currentItem
 

@@ -79,6 +79,7 @@ extension TrackPlayerCore {
         return
       }
 
+      BlendCore.shared.cancel(restoreQueue: true)
       self.isCasting = true
       self.player?.pause() // silence local output — audio now comes from the device
 

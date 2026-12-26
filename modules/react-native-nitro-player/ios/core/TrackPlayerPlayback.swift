@@ -243,6 +243,7 @@ extension TrackPlayerCore {
     self.intendedToPlay = false
     self.isRecoveringFromStall = false
     self.player?.pause()
+    BlendCore.shared.cancel(restoreQueue: true)
     playerQueue.asyncAfter(deadline: .now() + Constants.stateChangeDelay) { [weak self] in
       self?.emitStateChange()
     }
@@ -250,6 +251,9 @@ extension TrackPlayerCore {
 
   func seekInternal(position: Double) {
     guard let player = self.player else { return }
+    // The app arms the next Blend from the new position
+    BlendCore.shared.cancel(restoreQueue: true)
+    if seekBlendHandoff(to: position) { return }
     if seekStream(to: position) { return }
     // Seeking a loading item makes AVFoundation wait on the media server for its duration; a slow
     // stream runs that wait out and iOS kills the server, failing every player. Seek once ready.
@@ -296,6 +300,8 @@ extension TrackPlayerCore {
 
   func skipToNextInternal() {
     guard let queuePlayer = self.player else { return }
+    // A handoff item starts partway in, and a skip plays the next track from its start
+    BlendCore.shared.cancel(restoreQueue: true)
 
     // Lazy-load: AVQueuePlayer is empty because updatePlayerQueue deferred population.
     if queuePlayer.items().isEmpty && !currentTracks.isEmpty {
