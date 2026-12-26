@@ -42,29 +42,40 @@ struct BlendPlan: Decodable {
     }
   }
 
-  /// The longest overlap that is rendered, in seconds.
-  private static let maxOverlap: Double = 180
+  /// The longest overlap that is rendered, in seconds: the planner's 64 beats, at 40 a minute.
+  private static let maxOverlap: Double = 96
+  /// Past any track's end, in seconds. Frame counts of times this far still fit.
+  private static let maxTime: Double = 86_400
 
   var isUsable: Bool {
     let numbers = [
       recipe.outgoingStartSec, recipe.outgoingEndSec, recipe.incomingStartSec, recipe.incomingEndSec,
       recipe.durationSec, incomingLevelScale,
     ]
-    guard recipe.kind != "gapless", numbers.allSatisfy(\.isFinite), incomingLevelScale > 0 else { return false }
+    guard recipe.kind != "gapless", numbers.allSatisfy({ $0.isFinite && $0 <= Self.maxTime }),
+      incomingLevelScale > 0
+    else { return false }
     guard recipe.outgoingStartSec >= 0, recipe.outgoingEndSec > recipe.outgoingStartSec,
       recipe.outgoingEndSec - recipe.outgoingStartSec <= Self.maxOverlap
     else { return false }
     guard recipe.incomingStartSec >= 0, recipe.incomingEndSec > recipe.incomingStartSec,
-      recipe.incomingEndSec - recipe.incomingStartSec <= 2 * Self.maxOverlap
+      recipe.incomingEndSec - recipe.incomingStartSec <= 1.1 * Self.maxOverlap
     else { return false }
     guard recipe.rateSteps.first?.first == 0 else { return false }
     for step in recipe.rateSteps {
-      guard step.count == 2, step.allSatisfy(\.isFinite), (0.5...2).contains(step[1]) else { return false }
+      guard step.count == 2, (0...Self.maxOverlap).contains(step[0]), (0.5...2).contains(step[1])
+      else { return false }
     }
     for point in recipe.automation.values.joined() {
       guard point.count == 2, point.allSatisfy(\.isFinite) else { return false }
     }
     return true
+  }
+
+  /// Whether the overlap lies inside an outgoing track of `duration` seconds, NaN when unknown.
+  /// Past its end the player would move on before the overlap is over, or before it starts.
+  func fits(outgoingDuration duration: Double) -> Bool {
+    recipe.outgoingEndSec <= duration + 0.1
   }
 }
 

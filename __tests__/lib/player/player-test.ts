@@ -1604,6 +1604,51 @@ describe("playback events", () => {
       else expect(equalizer.setEnabled).not.toHaveBeenCalled();
     });
 
+    if (IS_IOS) {
+      it("with Blend on, has the engine turn loud tracks down too, so the volume stays put from one to the next", async () => {
+        serveLoudness({ "71": LOUD, "72": "-20" });
+        setPlaybackSettings({ blend: true, turnUpQuietTracks: true });
+        await playAlbumFromTrack(
+          albumTracks.slice(0, 2),
+          albumTracks[0],
+          album,
+        );
+        await settle();
+        const levels = {
+          "71": expect.closeTo(HALF / 100, 3),
+          "72": expect.closeTo(1.995, 3),
+        };
+        expect(lastBoosts()).toEqual(levels);
+        expect(engineVolume).toBe(100);
+
+        engine.trackChange({ ...clip, id: "72" }, "end");
+        expect(lastBoosts()["72"]).toEqual(levels["72"]);
+        expect(engineVolume).toBe(100);
+      });
+
+      it("keeps the playing track turned down the way it started as Blend goes on or off", async () => {
+        serveLoudness({ "71": LOUD, "72": LOUD, "73": LOUD });
+        await playAlbumFromTrack(albumTracks, albumTracks[0], album);
+        await settle();
+
+        setPlaybackSettings({ blend: true });
+        expect(engineVolume).toBeCloseTo(HALF, 1);
+        expect(lastBoosts()).toEqual({ "72": expect.closeTo(HALF / 100, 3) });
+
+        engine.trackChange({ ...clip, id: "72" }, "end");
+        await settle();
+        expect(engineVolume).toBe(100);
+
+        setPlaybackSettings({ blend: false });
+        expect(engineVolume).toBe(100);
+        expect(lastBoosts()).toEqual({ "72": expect.closeTo(HALF / 100, 3) });
+
+        engine.trackChange({ ...clip, id: "73" }, "end");
+        expect(engineVolume).toBeCloseTo(HALF, 1);
+        expect(lastBoosts()).toEqual({});
+      });
+    }
+
     it("offline, levels a saved track by the measurement kept with it", async () => {
       mockOffline = true;
       mockSavedFiles.set("71", "/files/71.flac");

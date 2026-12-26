@@ -35,14 +35,16 @@ final class BlendMix {
   let itemStartFrame: Int64
 
   private let step: Float
-  private let gain: UnsafeMutablePointer<Float>
-  private let low: UnsafeMutablePointer<Float>
-  private let rest: UnsafeMutablePointer<Float>
-  private let stemsLeft: UnsafeMutablePointer<Float>?
-  private let stemsRight: UnsafeMutablePointer<Float>?
+  // The render thread only reads these. They're the arrays rendered, not copies.
+  private let gain: [Float]
+  private let low: [Float]
+  private let rest: [Float]
+  private let hasStems: Bool
+  private let stemsLeft: [Float]
+  private let stemsRight: [Float]
   /// The incoming track, stretched and leveled.
-  private let incomingLeft: UnsafeMutablePointer<Float>
-  private let incomingRight: UnsafeMutablePointer<Float>
+  private let incomingLeft: [Float]
+  private let incomingRight: [Float]
 
   // The render thread's own state.
   private var expectedNext = Int64.min
@@ -59,40 +61,24 @@ final class BlendMix {
     self.itemStartFrame = itemStartFrame
     frames = outgoing.gain.count
     step = BlendMix.lowBandStep(sampleRate: sampleRate)
-    gain = BlendMix.copy(outgoing.gain)
-    low = BlendMix.copy(outgoing.low)
-    rest = BlendMix.copy(outgoing.rest)
-    stemsLeft = (outgoing.stems?.left).map(BlendMix.copy)
-    stemsRight = (outgoing.stems?.right).map(BlendMix.copy)
-    incomingLeft = BlendMix.copy(incoming.left)
-    incomingRight = BlendMix.copy(incoming.right)
-  }
-
-  private static func copy(_ values: [Float]) -> UnsafeMutablePointer<Float> {
-    let pointer = UnsafeMutablePointer<Float>.allocate(capacity: max(1, values.count))
-    values.withUnsafeBufferPointer { source in
-      if let base = source.baseAddress { pointer.initialize(from: base, count: values.count) }
-    }
-    return pointer
-  }
-
-  deinit {
-    gain.deallocate()
-    low.deallocate()
-    rest.deallocate()
-    stemsLeft?.deallocate()
-    stemsRight?.deallocate()
-    incomingLeft.deallocate()
-    incomingRight.deallocate()
+    gain = outgoing.gain
+    low = outgoing.low
+    rest = outgoing.rest
+    hasStems = outgoing.stems != nil
+    stemsLeft = outgoing.stems?.left ?? []
+    stemsRight = outgoing.stems?.right ?? []
+    incomingLeft = incoming.left
+    incomingRight = incoming.right
   }
 
   /// Mixes a buffer of the outgoing item in place, where it falls in the overlap. `sourceFrame` is
   /// where the buffer starts in the item's own time. Each channel's samples are `stride` apart.
-  /// Called on the audio render thread: nothing here allocates or waits.
+  /// Returns whether any of it was in the overlap. Called on the audio render thread: nothing here allocates or waits.
+  @discardableResult
   func mix(
     left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>?, stride: Int, count: Int,
     sourceFrame: Int64
-  ) {
+  ) -> Bool {
     // Near the item's end the tap's time counts up from below zero to the next item's start (see
     // BoostLimiter), and the next item starts where this one is cut.
     let start = sourceFrame < 0 ? startFrame + Int64(frames) + sourceFrame : sourceFrame + itemStartFrame
@@ -103,28 +89,29 @@ final class BlendMix {
     let drift = start &- expectedNext
     if drift > 1 || drift < -1 { primed = false }
     expectedNext = start + Int64(count)
-    guard mixed > 0 else { return }
+    guard mixed > 0 else { return false }
 
     var lowLeft = self.lowLeft
     var lowRight = self.lowRight
     if !primed {
       let at = first * stride
-      lowLeft = left[at] * rest[offset] + (stemsLeft?[offset] ?? 0)
-      if let right { lowRight = right[at] * rest[offset] + (stemsRight?[offset] ?? 0) }
+      lowLeft = left[at] * rest[offset] + (hasStems ? stemsLeft[offset] : 0)
+      if let right { lowRight = right[at] * rest[offset] + (hasStems ? stemsRight[offset] : 0) }
       primed = true
     }
     for i in 0..<mixed {
       let n = offset + i
       let at = (first + i) * stride
-      let l = left[at] * rest[n] + (stemsLeft?[n] ?? 0)
+      let l = left[at] * rest[n] + (hasStems ? stemsLeft[n] : 0)
       lowLeft += step * (l - lowLeft)
       left[at] = (l - lowLeft) * gain[n] + lowLeft * low[n] + incomingLeft[n]
       guard let right else { continue }
-      let r = right[at] * rest[n] + (stemsRight?[n] ?? 0)
+      let r = right[at] * rest[n] + (hasStems ? stemsRight[n] : 0)
       lowRight += step * (r - lowRight)
       right[at] = (r - lowRight) * gain[n] + lowRight * low[n] + incomingRight[n]
     }
     self.lowLeft = lowLeft
     self.lowRight = lowRight
+    return true
   }
 }

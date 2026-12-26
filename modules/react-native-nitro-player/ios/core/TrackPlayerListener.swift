@@ -25,6 +25,7 @@ extension TrackPlayerCore {
         guard let self, let player = self.player else { return }
         // Off clears the tap too, unless Blend uses it
         for item in player.items() { EqualizerCore.shared.applyAudioMix(to: item) }
+        self.followTrackLevel()
         NitroPlayerLogger.log("TrackPlayerCore",
           "🎛️ EQ toggled \(enabled ? "ON" : "OFF") — updated \(player.items().count) items for pipeline consistency")
       }
@@ -458,6 +459,7 @@ extension TrackPlayerCore {
   func currentItemDidChange() {
     BlendCore.shared.currentItemDidChange()
     LevelBoost.shared.play(trackId: player?.currentItem?.trackId)
+    followTrackLevel()
     // Clear old item observers
     currentItemObservers.removeAll()
 

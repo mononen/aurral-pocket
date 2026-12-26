@@ -147,7 +147,7 @@ class TrackPlayerCore: NSObject {
   internal var sleepStop: SleepStop?
   internal var sleepFade: TimeInterval = 0
   internal var sleepClock: DispatchWorkItem?
-  /// The volume the app asked for, which the fade scales.
+  /// The volume the app asked for. The fade scales it (see applyVolume).
   internal var appVolume: Float = 1
   /// The timer paused playback, so the pause isn't the end of the queue. Until the next play.
   internal var stoppedToSleep = false

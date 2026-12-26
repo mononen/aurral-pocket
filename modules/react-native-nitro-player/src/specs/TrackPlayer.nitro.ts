@@ -158,7 +158,7 @@ export interface TrackPlayer extends HybridObject<{
   setVolume(volume: number): Promise<void>
   /**
    * How far to turn each track up past full volume, by track id, from 1 to 2. A track left out
-   * plays at 1. Replaces the last set.
+   * plays at 1. Replaces the last set. On iOS a boost can also be under 1, to turn a track down.
    */
   setTrackBoosts(boosts: Record<string, number>): Promise<void>
 

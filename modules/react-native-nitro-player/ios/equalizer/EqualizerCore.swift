@@ -598,12 +598,14 @@ private func tapProcessCallback(
 
   let bufferList = UnsafeMutableAudioBufferListPointer(bufferListInOut)
   // A Blend is mixed in first: the equalizer and the boost act on what plays.
-  BlendCore.shared.process(bufferList, frames: Int(numberFramesOut.pointee), sourceRange: sourceRange)
+  let blends = BlendCore.shared.process(
+    bufferList, frames: Int(numberFramesOut.pointee), sourceRange: sourceRange)
 
   // A turned-up track goes through the limiter after the equalizer.
   defer {
     context.boost.process(
-      bufferList, frames: Int(numberFramesOut.pointee), sourceStart: sourceRange.start.seconds)
+      bufferList, frames: Int(numberFramesOut.pointee), sourceStart: sourceRange.start.seconds,
+      blends: blends)
   }
 
   // Check if equalizer is enabled
@@ -680,7 +682,9 @@ private func tapProcessCallback(
 
 /// Each track's boost (setTrackBoosts), applied in the equalizer's tap, as AVPlayer's volume stops
 /// at 1. Pocket keeps the equalizer flat and turns it on with Turn Up Quiet Tracks. Pocket gives the
-/// playing track's boost and the next one's, so the next is whichever isn't playing.
+/// playing track's boost and the next one's, so the next is whichever isn't playing. With Blend on,
+/// a boost under 1 turns a loud track down here too, as the tap changes from one track to the next
+/// on the exact sample.
 final class LevelBoost {
   static let shared = LevelBoost()
 
@@ -703,8 +707,15 @@ final class LevelBoost {
   func setBoosts(_ newBoosts: [String: Double]) {
     os_unfair_lock_lock(lock)
     defer { os_unfair_lock_unlock(lock) }
-    boosts = newBoosts.mapValues { Float(max(1, min(2, $0))) }
+    boosts = newBoosts.mapValues { Float(max(0, min(2, $0))) }
     refresh(moves: current.moves)
+  }
+
+  /// How far the track is turned down, from 0 to 1.
+  func turnedDown(trackId: String?) -> Float {
+    os_unfair_lock_lock(lock)
+    defer { os_unfair_lock_unlock(lock) }
+    return min(1, trackId.flatMap { boosts[$0] } ?? 1)
   }
 
   func play(trackId: String?) {
@@ -730,7 +741,8 @@ final class LevelBoost {
 }
 
 /// Turns the tap's audio up and keeps every peak it raises under `ceiling`, looking ahead within
-/// each buffer so it adds no delay, and takes back only what the boost added. The one tap serves
+/// each buffer so it adds no delay, and takes back only what the boost added, or while a Blend adds
+/// two tracks up, as much as their peaks take. The one tap serves
 /// every item, so it finds where the next one starts itself: about a second before an item ends,
 /// the player counts the source time up from below zero to the next item's start. The player
 /// reports the move about half a second after the tap has passed it.
@@ -751,6 +763,8 @@ final class BoostLimiter {
   private var seenMoves: UInt32 = 0
   private var awaitingNext = false
   private var aheadOfPlayer = false
+  /// A Blend held peaks further back than the boost allows, and that is still wearing off.
+  private var wearsOff = false
 
   func prepare(maxFrames: Int, sampleRate: Double) {
     unprepare()
@@ -772,6 +786,7 @@ final class BoostLimiter {
     gain = gains.playing
     awaitingNext = false
     aheadOfPlayer = false
+    wearsOff = false
   }
 
   func unprepare() {
@@ -784,7 +799,9 @@ final class BoostLimiter {
 
   deinit { unprepare() }
 
-  func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, sourceStart: Double) {
+  func process(
+    _ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, sourceStart: Double, blends: Bool
+  ) {
     let gains = LevelBoost.shared.gains
     if gains.moves != seenMoves {
       // The player caught up with the move, or moved elsewhere (a skip or a seek).
@@ -807,7 +824,7 @@ final class BoostLimiter {
     let after = boundary < frames ? gains.next : before
     if boundary < frames { aheadOfPlayer = true }
 
-    if gain == 1, before == 1, after == 1, reduction == 1 { return }
+    if gain == 1, before == 1, after == 1, reduction == 1, !blends { return }
     guard frames > 0, frames <= capacity, let gainAt, let allowed else { return }
 
     for i in 0..<frames {
@@ -822,7 +839,7 @@ final class BoostLimiter {
         for channel in 0..<channels { peak = max(peak, Swift.abs(samples[i * channels + channel])) }
       }
       let raised = peak * gain
-      allowed[i] = raised > ceiling ? max(1 / gain, ceiling / raised) : 1
+      allowed[i] = raised > ceiling ? max(blends ? 0 : min(1, 1 / gain), ceiling / raised) : 1
     }
     // Ahead of a peak, the gain comes down along a ramp instead of at the peak.
     var ahead = allowed[frames - 1]
@@ -833,7 +850,11 @@ final class BoostLimiter {
     var reduction = self.reduction
     for i in 0..<frames {
       // Held back no further than the gain it's under now, which may have come down.
-      reduction = max(1 / gainAt[i], min(allowed[i], reduction + (1 - reduction) * releaseCoef))
+      let least = min(1, 1 / gainAt[i])
+      let released = reduction + (1 - reduction) * releaseCoef
+      reduction = min(allowed[i], released)
+      // It closes in on 1 ever slower, so the last thousandth goes at once.
+      if blends || wearsOff { wearsOff = reduction < least * 0.999 } else { reduction = max(least, reduction) }
       let total = gainAt[i] * reduction
       for buffer in buffers {
         guard let data = buffer.mData else { continue }

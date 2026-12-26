@@ -30,7 +30,7 @@ extension TrackPlayerCore {
     sleepClock = nil
     sleepStop = stop
     sleepFade = fade
-    player?.volume = appVolume
+    applyVolume()
     if sleepsAtEnd(of: player?.currentItem) { BlendCore.shared.cancel(restoreQueue: true) }
     updateActionAtItemEnd()
     castManager?.setSleepStop(stop)
@@ -51,7 +51,7 @@ extension TrackPlayerCore {
       if isCasting { castManager?.sleepDeadlinePassed() } else { endSleepTimer(pausing: intendedToPlay) }
       return
     }
-    player?.volume = appVolume * sleepFadeVolume
+    applyVolume()
     let wait = left > sleepFade ? left - sleepFade : (isCasting ? left : min(left, sleepFadeStep))
     let work = DispatchWorkItem { [weak self] in self?.sleepTick() }
     sleepClock = work
@@ -72,7 +72,7 @@ extension TrackPlayerCore {
     }
     playerQueue.asyncAfter(deadline: .now() + sleepVolumeReturn) { [weak self] in
       guard let self, self.sleepStop == nil else { return }
-      self.player?.volume = self.appVolume
+      self.applyVolume()
     }
   }
 
@@ -82,7 +82,7 @@ extension TrackPlayerCore {
     if case .at(let deadline)? = sleepStop, !intendedToPlay, deadline <= Date() { endSleepTimer(pausing: false) }
     guard stoppedToSleep else { return }
     stoppedToSleep = false
-    if sleepStop == nil { player?.volume = appVolume }
+    if sleepStop == nil { applyVolume() }
   }
 
   func sleepsAtEnd(of item: AVPlayerItem?) -> Bool {

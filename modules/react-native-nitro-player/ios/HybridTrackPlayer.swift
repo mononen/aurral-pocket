@@ -93,7 +93,10 @@ final class HybridTrackPlayer: HybridTrackPlayerSpec {
   }
 
   func setTrackBoosts(boosts: Dictionary<String, Double>) throws -> Promise<Void> {
-    enqueue { LevelBoost.shared.setBoosts(boosts) }
+    enqueue {
+      LevelBoost.shared.setBoosts(boosts)
+      self.core.followTrackLevel()
+    }
   }
 
   // MARK: - Blend

@@ -93,6 +93,13 @@ extension TrackPlayerCore {
       }
     }
 
+    // A Blend's next item already plays the end of its track, so only a new source replaces it.
+    var reloadedTrackIds = updatedTrackIds
+    if let nextId = BlendCore.shared.nextTrackId, let update = safeTracks.first(where: { $0.id == nextId }),
+      update.url == findTrackById(nextId)?.url {
+      reloadedTrackIds.remove(nextId)
+    }
+
     // Update in PlaylistManager
     let affectedPlaylists = self.playlistManager.updateTracks(tracks: safeTracks)
 
@@ -210,7 +217,7 @@ extension TrackPlayerCore {
         self.preloadUpcomingTracks(from: self.currentTrackIndex + 1)
       } else {
         // A current AVPlayerItem already exists — preserve it and only rebuild upcoming items.
-        self.rebuildAVQueueFromCurrentPosition(changedTrackIds: updatedTrackIds)
+        self.rebuildAVQueueFromCurrentPosition(changedTrackIds: reloadedTrackIds)
         self.preloadUpcomingTracks(from: self.currentTrackIndex + 1)
       }
 

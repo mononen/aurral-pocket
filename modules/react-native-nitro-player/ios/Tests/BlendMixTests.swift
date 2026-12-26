@@ -90,9 +90,20 @@ final class BlendPlanTests: XCTestCase {
     XCTAssertFalse(try plan { $0["kind"] = "gapless" }.isUsable)
     XCTAssertFalse(try plan { $0["outgoingEndSec"] = 100 }.isUsable)
     XCTAssertFalse(try plan { $0["outgoingEndSec"] = 400 }.isUsable, "longer than is rendered")
+    XCTAssertFalse(try plan { $0["outgoingStartSec"] = 1e15; $0["outgoingEndSec"] = 1e15 + 30 }.isUsable)
+    XCTAssertFalse(try plan { $0["incomingStartSec"] = 1e15; $0["incomingEndSec"] = 1e15 + 31 }.isUsable)
+    XCTAssertFalse(try plan { $0["rateSteps"] = [[0, 1], [1e15, 1]] }.isUsable)
     XCTAssertFalse(try plan { $0["rateSteps"] = [[Double]]() }.isUsable)
     XCTAssertFalse(try plan { $0["rateSteps"] = [[0, 0]] }.isUsable)
     XCTAssertFalse(try plan { $0["automation"] = ["incoming.gain": [[0]]] }.isUsable)
+  }
+
+  func testAnOverlapPastTheOutgoingTracksEndDoesNotFit() throws {
+    let overlap = try plan()
+    XCTAssertTrue(overlap.fits(outgoingDuration: 200))
+    XCTAssertTrue(overlap.fits(outgoingDuration: 129.95), "a rounded length")
+    XCTAssertFalse(overlap.fits(outgoingDuration: 129))
+    XCTAssertFalse(overlap.fits(outgoingDuration: .nan), "not known yet")
   }
 
   func testACurveHoldsItsEndsAndRunsStraightBetweenPoints() {

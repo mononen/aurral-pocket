@@ -136,20 +136,26 @@ final class BlendCore {
 
   // MARK: - Following the player (on playerQueue)
 
+  /// The track the armed Blend plays into.
+  var nextTrackId: String? { handoffItem?.trackId }
+
   /// The player moved to another item.
   func currentItemDidChange() {
     guard let outgoing = outgoingItem else { return }
     let core = TrackPlayerCore.shared
     let current = core.player?.currentItem
     if current === outgoing { return }
-    guard let handoff = handoffItem, current === handoff else {
+    guard let handoff = handoffItem, let mix = armed, current === handoff else {
       cancel(restoreQueue: true)
       return
     }
     disarm()
-    // The player drops an item that fails for the next one, before its end. Nothing of the next
-    // track was heard then.
-    if outgoing.status == .failed { core.playWholeTrack(of: handoff, from: 0) }
+    // The player drops an item that fails for the next one, and a file's length can be an estimate
+    // that reads too long. Nothing of the next track was heard then.
+    let overlapStart = Double(mix.startFrame) / mix.sampleRate
+    if outgoing.status == .failed || core.lastKnownPosition < overlapStart {
+      core.playWholeTrack(of: handoff, from: 0)
+    }
   }
 
   /// The queue behind the playing item changed.
@@ -191,8 +197,9 @@ final class BlendCore {
     let previous = armed
     armed = mix
     os_unfair_lock_unlock(lock)
-    // Freed here, never under the lock
-    withExtendedLifetime(previous) {}
+    // The render thread may still hold it for the buffer it's on, and must not be the one to free it
+    guard let previous else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { withExtendedLifetime(previous) {} }
   }
 
   // MARK: - Arming
@@ -217,6 +224,7 @@ final class BlendCore {
     }
     let items = player.items()
     guard items.count >= 2, items[0] === item, items[1].trackId == plan.incomingId,
+      plan.fits(outgoingDuration: core.trackDurationSeconds(of: item)),
       plan.recipe.outgoingStartSec - item.trackTimeSeconds >= Self.minLead,
       plan.files.all.allSatisfy({ FileManager.default.fileExists(atPath: Self.localPath($0)) })
     else {
@@ -310,15 +318,17 @@ final class BlendCore {
   }
 
   /// Mixes the outgoing track with the rendered incoming one, in place, while the overlap plays.
-  /// `sourceRange` is where the buffer sits in the item's own time. Called on the audio render
-  /// thread: nothing here allocates or waits.
-  func process(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, sourceRange: CMTimeRange) {
-    guard frames > 0, !buffers.isEmpty, os_unfair_lock_trylock(lock) else { return }
+  /// `sourceRange` is where the buffer sits in the item's own time. Returns whether any of the
+  /// buffer was in the overlap. Called on the audio render thread: nothing here allocates or waits.
+  func process(
+    _ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, sourceRange: CMTimeRange
+  ) -> Bool {
+    guard frames > 0, !buffers.isEmpty, os_unfair_lock_trylock(lock) else { return false }
     defer { os_unfair_lock_unlock(lock) }
     let time = sourceRange.start
     guard let mix = armed, tapSampleRate == mix.sampleRate, time.isNumeric, time.timescale > 0,
       let left = buffers[0].mData?.assumingMemoryBound(to: Float.self)
-    else { return }
+    else { return false }
     var right: UnsafeMutablePointer<Float>?
     var stride = 1
     if buffers.count >= 2 {
@@ -327,7 +337,7 @@ final class BlendCore {
       right = left + 1
       stride = Int(buffers[0].mNumberChannels)
     }
-    mix.mix(
+    return mix.mix(
       left: left, right: right, stride: stride, count: frames,
       sourceFrame: Int64((Double(time.value) * mix.sampleRate / Double(time.timescale)).rounded()))
   }
@@ -396,63 +406,52 @@ final class BlendCore {
     case tooShort
   }
 
+  private typealias Stereo = (left: [Float], right: [Float])
+
   /// Renders both sides of the overlap, at `sampleRate`, as the tap will play them. `itemStart` is
-  /// where the outgoing item starts in its track, in seconds.
+  /// where the outgoing item starts in its track, in seconds. An array of the overlap takes tens of
+  /// megabytes, so no more of them are held at once than have to be.
   private static func render(plan: BlendPlan, sampleRate: Double, itemStart: Double) throws -> BlendMix {
     let recipe = plan.recipe
     let startFrame = Int64((recipe.outgoingStartSec * sampleRate).rounded())
     let frames = Int(Int64((recipe.outgoingEndSec * sampleRate).rounded()) - startFrame)
     guard frames > 0 else { throw BlendError.render }
-
-    // The original is what plays, so the stems add their difference to it.
-    var gainCurve = BlendCurve(recipe.automation["outgoing.gain"])
-    var lowCurve = BlendCurve(recipe.automation["outgoing.low"])
-    var restCurve = BlendCurve(recipe.automation["outgoing.rest"])
-    var vocalsCurve = BlendCurve(recipe.automation["outgoing.vocals"])
-    var drumsCurve = BlendCurve(recipe.automation["outgoing.drums"])
-    let vocals = try readStem(
-      plan.files.outgoingVocals, used: recipe.usesStems, startSec: recipe.outgoingStartSec, frames: frames,
-      sampleRate: sampleRate)
-    let drums = try readStem(
-      plan.files.outgoingDrums, used: recipe.usesStems, startSec: recipe.outgoingStartSec, frames: frames,
-      sampleRate: sampleRate)
-    var gain = [Float](repeating: 1, count: frames)
-    var low = [Float](repeating: 1, count: frames)
-    var rest = [Float](repeating: 1, count: frames)
-    let hasStems = vocals != nil || drums != nil
-    var stemsLeft = [Float](repeating: 0, count: hasStems ? frames : 0)
-    var stemsRight = stemsLeft
-    for n in 0..<frames {
-      let t = Double(n) / sampleRate
-      gain[n] = Float(gainCurve.value(at: t))
-      low[n] = Float(lowCurve.value(at: t))
-      let base = restCurve.value(at: t)
-      rest[n] = Float(base)
-      if let vocals {
-        let weight = Float(vocalsCurve.value(at: t) - base)
-        stemsLeft[n] += vocals.left[n] * weight
-        stemsRight[n] += vocals.right[n] * weight
-      }
-      if let drums {
-        let weight = Float(drumsCurve.value(at: t) - base)
-        stemsLeft[n] += drums.left[n] * weight
-        stemsRight[n] += drums.right[n] * weight
-      }
-    }
-
+    let incoming = try renderIncoming(plan: plan, sampleRate: sampleRate, frames: frames)
     return BlendMix(
       sampleRate: sampleRate, startFrame: startFrame,
       itemStartFrame: Int64((itemStart * sampleRate).rounded()),
-      outgoing: BlendMix.Outgoing(
-        gain: gain, low: low, rest: rest, stems: hasStems ? (left: stemsLeft, right: stemsRight) : nil),
-      incoming: try renderIncoming(plan: plan, sampleRate: sampleRate, frames: frames))
+      outgoing: try renderOutgoing(plan: plan, sampleRate: sampleRate, frames: frames), incoming: incoming)
+  }
+
+  /// The outgoing track's gains. The original is what plays, so the stems add their difference to it.
+  private static func renderOutgoing(
+    plan: BlendPlan, sampleRate: Double, frames: Int
+  ) throws -> BlendMix.Outgoing {
+    let recipe = plan.recipe
+    func gains(_ layer: String) -> [Float] {
+      var curve = BlendCurve(recipe.automation[layer])
+      return (0..<frames).map { Float(curve.value(at: Double($0) / sampleRate)) }
+    }
+    var outgoing = BlendMix.Outgoing(
+      gain: gains("outgoing.gain"), low: gains("outgoing.low"), rest: gains("outgoing.rest"), stems: nil)
+    guard recipe.usesStems else { return outgoing }
+    let silence = [Float](repeating: 0, count: frames)
+    var stems: Stereo = (left: silence, right: silence)
+    for (path, layer) in [
+      (plan.files.outgoingVocals, "outgoing.vocals"), (plan.files.outgoingDrums, "outgoing.drums"),
+    ] {
+      var curve = BlendCurve(recipe.automation[layer])
+      try add(stem: path, to: &stems, startSec: recipe.outgoingStartSec, sampleRate: sampleRate) { n in
+        Float(curve.value(at: Double(n) / sampleRate)) - outgoing.rest[n]
+      }
+    }
+    outgoing.stems = stems
+    return outgoing
   }
 
   /// The incoming track's side: its layers mixed in source time, stretched, then split into bands
   /// and leveled in the overlap's own time.
-  private static func renderIncoming(
-    plan: BlendPlan, sampleRate: Double, frames: Int
-  ) throws -> (left: [Float], right: [Float]) {
+  private static func renderIncoming(plan: BlendPlan, sampleRate: Double, frames: Int) throws -> Stereo {
     let recipe = plan.recipe
     let steps = recipe.rateSteps.map { (wall: $0[0], rate: $0[1]) }
     let sourceStart = recipe.incomingStartSec - steps[0].rate * preRoll
@@ -461,36 +460,27 @@ final class BlendCore {
     var layers = try readWindow(
       path: localPath(plan.files.incoming), startSec: sourceStart, frames: sourceFrames, sampleRate: sampleRate)
     if recipe.usesStems {
-      let vocals = try readStem(
-        plan.files.incomingVocals, used: true, startSec: sourceStart, frames: sourceFrames, sampleRate: sampleRate)
-      let drums = try readStem(
-        plan.files.incomingDrums, used: true, startSec: sourceStart, frames: sourceFrames, sampleRate: sampleRate)
-      var restCurve = BlendCurve(recipe.automation["incoming.rest"])
-      var vocalsCurve = BlendCurve(recipe.automation["incoming.vocals"])
-      var drumsCurve = BlendCurve(recipe.automation["incoming.drums"])
+      var rest = BlendCurve(recipe.automation["incoming.rest"])
       var clock = BlendClock(startSec: recipe.incomingStartSec, steps: steps)
       for m in 0..<sourceFrames {
-        let wall = clock.wall(forSource: sourceStart + Double(m) / sampleRate)
-        let base = Float(restCurve.value(at: wall))
-        var l = layers.left[m] * base
-        var r = layers.right[m] * base
-        if let vocals {
-          let weight = Float(vocalsCurve.value(at: wall)) - base
-          l += vocals.left[m] * weight
-          r += vocals.right[m] * weight
+        let base = Float(rest.value(at: clock.wall(forSource: sourceStart + Double(m) / sampleRate)))
+        layers.left[m] *= base
+        layers.right[m] *= base
+      }
+      for (path, layer) in [
+        (plan.files.incomingVocals, "incoming.vocals"), (plan.files.incomingDrums, "incoming.drums"),
+      ] {
+        var curve = BlendCurve(recipe.automation[layer])
+        var rest = BlendCurve(recipe.automation["incoming.rest"])
+        var clock = BlendClock(startSec: recipe.incomingStartSec, steps: steps)
+        try add(stem: path, to: &layers, startSec: sourceStart, sampleRate: sampleRate) { m in
+          let wall = clock.wall(forSource: sourceStart + Double(m) / sampleRate)
+          return Float(curve.value(at: wall) - rest.value(at: wall))
         }
-        if let drums {
-          let weight = Float(drumsCurve.value(at: wall)) - base
-          l += drums.left[m] * weight
-          r += drums.right[m] * weight
-        }
-        layers.left[m] = l
-        layers.right[m] = r
       }
     }
 
-    var out = try stretch(
-      left: layers.left, right: layers.right, steps: steps, sampleRate: sampleRate, frames: frames)
+    var out = try stretch(&layers, steps: steps, sampleRate: sampleRate, frames: frames)
 
     var gainCurve = BlendCurve(recipe.automation["incoming.gain"])
     var lowCurve = BlendCurve(recipe.automation["incoming.low"])
@@ -512,16 +502,32 @@ final class BlendCore {
     return out
   }
 
-  /// Time-stretches the incoming layer mix. Takes `frames` of output that start where the
-  /// overlap does, which is `preRoll` seconds (plus the stretch's own delay) into what the
-  /// stretch produces.
+  /// Adds a stem to `layers`, which start at `startSec`, by the weight it has at each frame.
+  /// `weight` is asked for the frames in order.
+  private static func add(
+    stem path: String?, to layers: inout Stereo, startSec: Double, sampleRate: Double, weight: (Int) -> Float
+  ) throws {
+    guard let path else { return }
+    let frames = layers.left.count
+    let stem = try readWindow(path: localPath(path), startSec: startSec, frames: frames, sampleRate: sampleRate)
+    for n in 0..<frames {
+      let share = weight(n)
+      layers.left[n] += stem.left[n] * share
+      layers.right[n] += stem.right[n] * share
+    }
+  }
+
+  /// Time-stretches the incoming layer mix, and empties `layers` once it has read them. Takes
+  /// `frames` of output that start where the overlap does, which is `preRoll` seconds (plus the
+  /// stretch's own delay) into what the stretch produces.
   private static func stretch(
-    left: [Float], right: [Float], steps: [(wall: Double, rate: Double)], sampleRate: Double, frames: Int
-  ) throws -> (left: [Float], right: [Float]) {
+    _ layers: inout Stereo, steps: [(wall: Double, rate: Double)], sampleRate: Double, frames: Int
+  ) throws -> Stereo {
     let preFrames = Int((preRoll * sampleRate).rounded())
     if steps.allSatisfy({ $0.rate == 1 }) {
-      guard left.count >= preFrames + frames else { throw BlendError.render }
-      return (Array(left[preFrames..<(preFrames + frames)]), Array(right[preFrames..<(preFrames + frames)]))
+      let overlap = preFrames..<(preFrames + frames)
+      guard layers.left.count >= overlap.upperBound else { throw BlendError.render }
+      return (left: Array(layers.left[overlap]), right: Array(layers.right[overlap]))
     }
 
     guard let format = AVAudioFormat(
@@ -540,13 +546,15 @@ final class BlendCore {
     try engine.start()
     defer { engine.stop() }
 
-    guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(left.count)),
+    let sourceFrames = layers.left.count
+    guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sourceFrames)),
       let inputData = input.floatChannelData,
       let output = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: maxChunk)
     else { throw BlendError.format }
-    left.withUnsafeBufferPointer { inputData[0].update(from: $0.baseAddress!, count: left.count) }
-    right.withUnsafeBufferPointer { inputData[1].update(from: $0.baseAddress!, count: right.count) }
-    input.frameLength = AVAudioFrameCount(left.count)
+    layers.left.withUnsafeBufferPointer { inputData[0].update(from: $0.baseAddress!, count: sourceFrames) }
+    layers.right.withUnsafeBufferPointer { inputData[1].update(from: $0.baseAddress!, count: sourceFrames) }
+    layers = (left: [], right: [])
+    input.frameLength = AVAudioFrameCount(sourceFrames)
     player.scheduleBuffer(input, completionHandler: nil)
     player.play()
 
@@ -556,8 +564,8 @@ final class BlendCore {
     let total = drop + frames
     // Each step's rate takes over where its wall time falls in the output.
     let boundaries = steps.map { Int(((preRoll + $0.wall) * sampleRate).rounded()) }
-    var outLeft = [Float](repeating: 0, count: total)
-    var outRight = [Float](repeating: 0, count: total)
+    var outLeft = [Float](repeating: 0, count: frames)
+    var outRight = [Float](repeating: 0, count: frames)
     var produced = 0
     var step = 0
     var retries = 0
@@ -573,9 +581,9 @@ final class BlendCore {
       case .success, .insufficientDataFromInputNode:
         // Past the end of the input what comes out is silence, and the arrays already hold that.
         let got = min(Int(output.frameLength), chunk)
-        for k in 0..<got {
-          outLeft[produced + k] = rendered[0][k]
-          outRight[produced + k] = rendered[1][k]
+        for k in 0..<got where produced + k >= drop {
+          outLeft[produced + k - drop] = rendered[0][k]
+          outRight[produced + k - drop] = rendered[1][k]
         }
         produced += chunk
         retries = 0
@@ -588,22 +596,14 @@ final class BlendCore {
         throw BlendError.render
       }
     }
-    return (Array(outLeft[drop..<total]), Array(outRight[drop..<total]))
-  }
-
-  /// A stem's window, or nil when the recipe doesn't use stems or the track has none.
-  private static func readStem(
-    _ path: String?, used: Bool, startSec: Double, frames: Int, sampleRate: Double
-  ) throws -> (left: [Float], right: [Float])? {
-    guard used, let path else { return nil }
-    return try readWindow(path: localPath(path), startSec: startSec, frames: frames, sampleRate: sampleRate)
+    return (left: outLeft, right: outRight)
   }
 
   /// The audio of `path` from `startSec`, as `frames` frames of stereo at `sampleRate`.
   /// Before the file's start and past its end it is silence.
   private static func readWindow(
     path: String, startSec: Double, frames: Int, sampleRate: Double
-  ) throws -> (left: [Float], right: [Float]) {
+  ) throws -> Stereo {
     var left = [Float](repeating: 0, count: frames)
     var right = [Float](repeating: 0, count: frames)
     let lead = max(0, Int((-startSec * sampleRate).rounded()))

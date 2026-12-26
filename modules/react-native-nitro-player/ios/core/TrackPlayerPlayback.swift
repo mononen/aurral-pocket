@@ -97,9 +97,23 @@ extension TrackPlayerCore {
     }
     let normalized = Float(clamped / 100.0)
     appVolume = normalized
-    player?.volume = normalized * sleepFadeVolume
+    applyVolume()
     NitroPlayerLogger.log(
       "TrackPlayerCore", "🔊 Volume set to \(Int(clamped))% (normalized: \(normalized))")
+  }
+  /// Sets the player's volume from the app's. An item without the tap is turned down here instead
+  /// (see LevelBoost). Must be called on playerQueue.
+  func applyVolume() {
+    guard let player else { return }
+    let item = player.currentItem
+    let turnedDown = item?.audioMix == nil ? LevelBoost.shared.turnedDown(trackId: item?.trackId) : 1
+    player.volume = appVolume * sleepFadeVolume * turnedDown
+  }
+
+  /// After the current item, its tap or its boost changed. A sleep timer that just paused still
+  /// holds the volume down.
+  func followTrackLevel() {
+    if !stoppedToSleep { applyVolume() }
   }
   func setVolume(volume: Double) async {
     await withPlayerQueueNoThrow { self.setVolumeOnQueue(volume: volume) }
