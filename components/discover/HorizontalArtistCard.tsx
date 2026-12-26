@@ -14,6 +14,10 @@ export type HorizontalArtistCardProps = {
   onPress?: () => void;
   /** Opens the artist's actions. */
   onLongPress?: () => void;
+  /**
+   * Fills a grid column, keeping room for two lines and a subtitle so the
+   * grid's rows line up. A rail's card ends at its text.
+   */
   fill?: boolean;
   imageUrl?: string | null;
 };
@@ -61,7 +65,7 @@ function HorizontalArtistCardComponent({
           </View>
         )}
       </View>
-      <View style={styles.info}>
+      <View style={[styles.info, fill && styles.infoFixed]}>
         <Text
           variant="body"
           style={[styles.name, { color: colors.text, ...Fonts.semiBold }]}
@@ -107,8 +111,10 @@ const styles = StyleSheet.create({
   info: {
     paddingTop: 8,
     gap: 2,
-    height: 60,
     alignItems: "center",
+  },
+  infoFixed: {
+    height: 60,
   },
   name: {
     fontSize: 13,

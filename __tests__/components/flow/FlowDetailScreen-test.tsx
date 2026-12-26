@@ -2,7 +2,7 @@ jest.mock("burnt", () => ({ toast: jest.fn() }));
 
 let mockUser: {
   role: string;
-  permissions: { accessPlaylists: boolean; addAlbum?: boolean };
+  permissions: Partial<Record<Permission, boolean>>;
 };
 jest.mock("@/contexts/auth-context", () => ({
   useAuth: () => ({
@@ -45,13 +45,11 @@ jest.mock("@/lib/api/library", () => ({
 
 jest.mock("@/lib/player/player", () => ({
   pause: jest.fn(),
-  pauseClip: jest.fn(),
   playItem: jest.fn(),
   playQueueFrom: jest.fn(() => Promise.resolve(true)),
   resume: jest.fn(),
   useCurrentTrack: () => null,
   usePlaybackState: () => "stopped",
-  usePlayerStatus: () => ({}),
 }));
 
 jest.mock("@/components/library/PlayingBars", () => ({
@@ -183,6 +181,7 @@ import {
 import { requestTrackDownload } from "@/lib/api/library";
 import { playQueueFrom } from "@/lib/player/player";
 import { recordPlaylistPlay } from "@/lib/playlist-plays";
+import type { Permission } from "@/lib/types/auth";
 import type {
   Flow,
   FlowStatusSnapshot,
@@ -293,7 +292,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   setBaseUrl("http://server");
   setAuthToken("token");
-  mockUser = { role: "user", permissions: { accessPlaylists: true } };
+  mockUser = {
+    role: "user",
+    permissions: { accessFlows: true, accessPlaylists: true, addAlbum: true },
+  };
   jest.spyOn(Alert, "alert").mockImplementation(() => {});
   serve();
 });
@@ -305,8 +307,11 @@ afterEach(() => {
 });
 
 describe("FlowDetailScreen", () => {
-  it("refuses a deep link without accessPlaylists, requesting nothing", async () => {
-    mockUser = { role: "user", permissions: { accessPlaylists: false } };
+  it("refuses a deep link without accessFlows, requesting nothing", async () => {
+    mockUser = {
+      role: "user",
+      permissions: { accessFlows: false, accessPlaylists: true },
+    };
 
     await renderPage();
 
@@ -425,7 +430,7 @@ describe("FlowDetailScreen", () => {
     expect(screen.getByText("Artist b · Trending this week")).toBeTruthy();
   });
 
-  it("names the album when every track has the same reason", async () => {
+  it("names only the artist when every track has the same reason", async () => {
     serve({
       jobs: [
         job("a", { reason: "Trending this week" }),
@@ -435,7 +440,7 @@ describe("FlowDetailScreen", () => {
 
     await open();
 
-    expect(screen.getByText("Artist a · Album a")).toBeTruthy();
+    expect(screen.getByText("Artist a")).toBeTruthy();
   });
 
   it("lists failed and cancelled tracks, and retries one from its menu", async () => {
@@ -463,12 +468,34 @@ describe("FlowDetailScreen", () => {
     expect(await screen.findByText("Queued")).toBeTruthy();
   });
 
+  it("offers no download or retry without permission to download, but still stops one", async () => {
+    mockUser = {
+      role: "user",
+      permissions: { accessFlows: true, accessPlaylists: true },
+    };
+    serve({
+      jobs: [
+        job("a"),
+        job("b", { status: "failed" }),
+        job("s", { status: "saved" }),
+        job("d", { status: "downloading" }),
+      ],
+    });
+    await open();
+
+    expect(screen.queryByText(/^Download \d/)).toBeNull();
+    expect(await sheetAction("Track b", "Retry Download")).toBeNull();
+    expect(await sheetAction("Track s", "Download")).toBeNull();
+    expect(await sheetAction("Track d", "Restart Download")).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop Download" })).toBeTruthy();
+  });
+
   describe("saved picks", () => {
     beforeEach(() => {
       serve({ jobs: [job("a"), job("s", { status: "saved" })] });
     });
 
-    it("previews one alongside the downloaded tracks, without counting a play", async () => {
+    it("previews one alongside the downloaded tracks", async () => {
       await open();
       expect(screen.getByText("Not downloaded")).toBeTruthy();
 
@@ -477,8 +504,28 @@ describe("FlowDetailScreen", () => {
       const [items, startId] = mockPlayQueueFrom.mock.calls[0];
       expect(items.map((item: { id: string }) => item.id)).toEqual(["a", "s"]);
       expect(startId).toBe("s");
-      expect(items[0].recordHistory).not.toBe(false);
-      expect(items[1].recordHistory).toBe(false);
+      expect(items[1]).toMatchObject({ isPreview: true });
+    });
+
+    it("plays them in their places among the downloaded ones", async () => {
+      serve({
+        jobs: [
+          job("s", { status: "saved" }),
+          job("a"),
+          job("t", { status: "saved" }),
+        ],
+      });
+      await open();
+
+      await fireEvent.press(screen.getByText("Play"));
+
+      const [items, startId] = mockPlayQueueFrom.mock.calls[0];
+      expect(items.map((item: { id: string }) => item.id)).toEqual([
+        "s",
+        "a",
+        "t",
+      ]);
+      expect(startId).toBe("s");
     });
 
     it("downloads one from its menu", async () => {
@@ -551,13 +598,13 @@ describe("FlowDetailScreen", () => {
   });
 
   describe("playing", () => {
-    it("queues the ready tracks under the flow's name", async () => {
+    it("queues its tracks under the flow's name", async () => {
       await open();
 
       await fireEvent.press(screen.getByText("Play"));
 
       const [items, startId, context] = mockPlayQueueFrom.mock.calls[0];
-      expect(items.map((item: { id: string }) => item.id)).toEqual(["a"]);
+      expect(items.map((item: { id: string }) => item.id)).toEqual(["a", "b"]);
       expect(startId).toBe("a");
       expect(context).toMatchObject({ albumTitle: "Chill" });
     });
@@ -603,7 +650,11 @@ describe("FlowDetailScreen", () => {
     beforeEach(() => {
       mockUser = {
         role: "user",
-        permissions: { accessPlaylists: true, addAlbum: true },
+        permissions: {
+          accessFlows: true,
+          accessPlaylists: true,
+          addAlbum: true,
+        },
       };
     });
 
@@ -686,7 +737,10 @@ describe("FlowDetailScreen", () => {
     });
 
     it("isn't offered without permission to add albums", async () => {
-      mockUser = { role: "user", permissions: { accessPlaylists: true } };
+      mockUser = {
+        role: "user",
+        permissions: { accessFlows: true, accessPlaylists: true },
+      };
       await open();
 
       expect(await sheetAction("Track a", "Add to Library")).toBeNull();
@@ -855,6 +909,13 @@ describe("FlowDetailScreen", () => {
         );
         expect(screen.getByText("Not downloaded")).toBeTruthy();
       });
+    });
+
+    it("can't convert without access to playlists", async () => {
+      mockUser = { role: "user", permissions: { accessFlows: true } };
+      await open();
+
+      expect(screen.queryByText("Save as Playlist")).toBeNull();
     });
 
     it("can't convert a flow with nothing downloaded", async () => {

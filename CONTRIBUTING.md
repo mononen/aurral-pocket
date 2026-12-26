@@ -12,6 +12,7 @@ Search existing issues and pull requests first.
 
 - **Bug:** open a [bug report](https://github.com/dylfrancis/aurral-pocket/issues/new?template=bug_report.md) with steps to reproduce it, your device, and your Aurral version.
 - **Feature:** open a [feature request](https://github.com/dylfrancis/aurral-pocket/issues/new?template=feature_request.md) and wait for a maintainer to agree that it fits before you write code. For a new screen or layout, include a sketch so the layout can be agreed first.
+- **Ask before you take an issue.** Comment on it to say you'd like to work on it, and wait for a maintainer to assign it to you before you start. An issue that already has an assignee is being worked on, so pick another one.
 
 ## Pull requests
 
@@ -32,7 +33,7 @@ npm test
 npm run test:android
 ```
 
-CI runs lint and both test suites on every pull request. If you change `lib/api/`, also run the [API contract check](./README.md#api-contract-check).
+CI runs lint and both test suites on every pull request. If you change `lib/api/`, also run the [API contract check](./README.md#api-contract-check). If you change the audio engine in `modules/react-native-nitro-player/`, run its tests too: [POCKET.md](./modules/react-native-nitro-player/POCKET.md#tests) says how.
 
 ## Use an AI agent
 

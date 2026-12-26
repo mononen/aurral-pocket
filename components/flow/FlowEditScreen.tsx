@@ -39,6 +39,7 @@ import {
   useSetFlowEnabled,
   useUpdateFlow,
 } from "@/hooks/flow";
+import { useHasPermission } from "@/hooks/auth/use-has-permission";
 import { flowStatusQueryOptions } from "@/hooks/flow/use-flow-status";
 import { Fonts, Radius } from "@/constants/theme";
 import { IS_IOS } from "@/constants/platform";
@@ -65,7 +66,6 @@ import {
   type MixSource,
   type PlaylistCoverDraft,
 } from "@/lib/types/flow";
-import { useColorScheme } from "@/hooks/use-color-scheme";
 import { useColors } from "@/hooks/use-colors";
 
 /** The web's labels and lines for each source (`flowFormComponents.tsx`). */
@@ -125,6 +125,8 @@ function FlowEditForm({ existingFlow }: { existingFlow: Flow | null }) {
   const deleteFlow = useDeleteFlow();
   const setEnabled = useSetFlowEnabled();
   const downloadSaved = useDownloadSavedFlowTracks();
+  // Aurral turns Download Automatically off for an account without addAlbum.
+  const canDownload = useHasPermission()("addAlbum");
 
   const [defaultValues] = useState(() =>
     existingFlow
@@ -598,11 +600,13 @@ function FlowEditForm({ existingFlow }: { existingFlow: Flow | null }) {
               accessibilityLabel="Flow On"
             />
           </FlowFormRow>
-          {switchRow(
-            "autoDownload",
-            "Download Automatically",
-            "Off saves new tracks to the flow without downloading them",
-          )}
+          {canDownload
+            ? switchRow(
+                "autoDownload",
+                "Download Automatically",
+                "Off saves new tracks to the flow without downloading them",
+              )
+            : null}
           {switchRow("recordHistory", "Scrobble Plays")}
           {switchRow(
             "showInLibrary",
@@ -646,7 +650,6 @@ function CountField({
   value: number;
   onChange: (count: number) => void;
 }) {
-  const scheme = useColorScheme();
   const colors = useColors();
   const [draft, setDraft] = useState<string | null>(null);
 
@@ -666,7 +669,7 @@ function CountField({
       returnKeyType="done"
       maxLength={3}
       style={[
-        inputThemedStyle(scheme),
+        inputThemedStyle(colors),
         styles.countField,
         { color: value === 0 && draft === null ? colors.subtle : colors.text },
       ]}

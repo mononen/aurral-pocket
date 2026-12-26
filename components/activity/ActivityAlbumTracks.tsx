@@ -9,30 +9,35 @@ import { ReviewActions } from "./ReviewActions";
 
 type ActivityAlbumTracksProps = {
   tracks: ActivityItem[];
-  canPreview: boolean;
+  /**
+   * Lists a song awaiting review with its file and decisions. Without it, the
+   * song is a row like the rest.
+   */
+  review?: boolean;
 };
 
 export function ActivityAlbumTracks({
   tracks,
-  canPreview,
+  review,
 }: ActivityAlbumTracksProps) {
-  const colors = useColors();
   const multiDisc = tracks.some((track) => (track.discNumber ?? 1) > 1);
 
   return (
-    <View style={[styles.tracks, { borderTopColor: colors.separator }]}>
-      {tracks.map((track, index) => {
-        if (track.status === "blocked") {
-          return (
-            <ReviewTrack key={track.id} track={track} canPreview={canPreview} />
-          );
+    <View>
+      {tracks.map((track) => {
+        if (review && track.status === "blocked") {
+          return <ReviewTrack key={track.id} track={track} />;
         }
-        const number = track.trackNumber ?? index + 1;
+        const number = track.trackNumber ?? "";
         return (
           <AlbumTrack
             key={track.id}
             track={track}
-            number={multiDisc ? `${track.discNumber ?? 1}-${number}` : number}
+            number={
+              multiDisc && number
+                ? `${track.discNumber ?? 1}-${number}`
+                : number
+            }
           />
         );
       })}
@@ -40,18 +45,12 @@ export function ActivityAlbumTracks({
   );
 }
 
-function ReviewTrack({
-  track,
-  canPreview,
-}: {
-  track: ActivityItem;
-  canPreview: boolean;
-}) {
+function ReviewTrack({ track }: { track: ActivityItem }) {
   const colors = useColors();
   const reason = reviewReason(track);
   return (
     <View style={styles.reviewTrack}>
-      <ActivityThumb item={track} canPreview={canPreview} />
+      <ActivityThumb item={track} />
       <View style={styles.meta}>
         <Text variant="body" numberOfLines={1}>
           {track.trackName || track.title}
@@ -117,11 +116,6 @@ function AlbumTrack({
 }
 
 const styles = StyleSheet.create({
-  tracks: {
-    marginHorizontal: 10,
-    paddingVertical: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
   track: {
     flexDirection: "row",
     alignItems: "center",
@@ -136,6 +130,9 @@ const styles = StyleSheet.create({
   },
   title: {
     flex: 1,
+    // A sheet measures its rows before it has a width, and with flex alone
+    // the text keeps that first, full width and runs past the row's end.
+    flexShrink: 1,
   },
   reviewTrack: {
     flexDirection: "row",

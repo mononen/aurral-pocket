@@ -50,6 +50,7 @@ jest.mock("@/lib/offline/saved-library", () => ({
   canPlayNow: () => true,
   savedLibraryReady: () => Promise.resolve(),
   savedTranscode: () => undefined,
+  savedCopyQuality: () => undefined,
   isSavedFilePath: () => false,
   onSavedFilesChange: () => () => {},
   setPlayingTrack: () => {},
@@ -114,6 +115,7 @@ import {
   playAlbumFromTrack,
   playInPlaceOfQueue,
   playItem,
+  playQueueFrom,
   restoreSavedQueue,
   seekTo,
 } from "@/lib/player/player";
@@ -122,7 +124,8 @@ import {
   startQueueSync,
   useOtherDevice,
 } from "@/lib/player/queue-sync";
-import { saveQueue } from "@/lib/player/saved-queue";
+import { readSavedQueue, saveQueue } from "@/lib/player/saved-queue";
+import { previewPlayerTrack, toPlayerTrack } from "@/lib/player/track-item";
 import type { Track } from "@/lib/types/library";
 import { PlayerQueue, TrackPlayer } from "react-native-nitro-player";
 import { callbackManager } from "react-native-nitro-player/src/hooks/callbackManager";
@@ -217,6 +220,7 @@ let engine: {
   trackChange: Parameters<typeof manager.subscribeToTrackChange>[0];
   stateChange: Parameters<typeof manager.subscribeToPlaybackState>[0];
   progress: Parameters<typeof manager.subscribeToPlaybackProgressChange>[0];
+  seek: Parameters<typeof manager.subscribeToSeek>[0];
 };
 let enginePlaylist: string[] = [];
 const appStateListeners = new Set<(state: AppStateStatus) => void>();
@@ -226,6 +230,27 @@ const spies: jest.SpyInstance[] = [];
 
 function startSync(): void {
   stopSync = startQueueSync();
+}
+
+/** What the phone kept of its queue when the app last closed. */
+function closeWithQueue(): Promise<void> {
+  return saveQueue({
+    items: okComputer.map((t) => ({
+      id: t.id,
+      title: t.title,
+      artist: "Radiohead",
+      album: "OK Computer",
+      artwork: null,
+      streamPath: t.streamPath!,
+    })),
+    originalIds: ["71", "72", "73"],
+    currentId: "72",
+    positionSeconds: 61,
+    durationSeconds: 240,
+    album,
+    shuffle: false,
+    repeat: "off",
+  });
 }
 
 function moveTo(id: string): void {
@@ -245,6 +270,7 @@ beforeAll(() => {
     trackChange: manager.subscribeToTrackChange.mock.calls[0][0],
     stateChange: manager.subscribeToPlaybackState.mock.calls[0][0],
     progress: manager.subscribeToPlaybackProgressChange.mock.calls[0][0],
+    seek: manager.subscribeToSeek.mock.calls[0][0],
   };
 });
 
@@ -364,27 +390,40 @@ describe("saving the queue to Aurral", () => {
     expect(save.streamPaths[save.current]).toBe("/library/stream/12/100");
   });
 
-  it("leaves Aurral's copy alone when the saved queue comes back at launch", async () => {
-    await saveQueue({
-      items: okComputer.map((t) => ({
-        id: t.id,
-        title: t.title,
-        artist: "Radiohead",
-        album: "OK Computer",
-        artwork: null,
-        streamPath: t.streamPath!,
-      })),
-      originalIds: ["71", "72", "73"],
-      currentId: "72",
-      positionSeconds: 61,
-      durationSeconds: 240,
-      album,
-      shuffle: false,
-      repeat: "off",
-    });
+  it("leaves out songs the Library doesn't have, and waits on one to pass", async () => {
+    const [first, second] = [track("71"), track("72")].map((t) =>
+      toPlayerTrack(t, album)!,
+    );
+    const preview = previewPlayerTrack({
+      id: "dz-1",
+      title: "Idioteque",
+      artist: "Radiohead",
+      album: "Kid A",
+      artwork: null,
+      durationMs: 309_000,
+    })!;
+    startSync();
 
-    // As the app's layout does: the restore is still probing its tracks when
-    // the sync starts.
+    await playQueueFrom([first, preview, second], "72", album);
+    await settle();
+    expect(mockSavePlayQueue).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        streamPaths: ["/library/stream/12/71", "/library/stream/12/72"],
+        current: 1,
+      }),
+    );
+
+    mockSavePlayQueue.mockClear();
+    await playQueueFrom([first, preview, second], "dz-1", album);
+    await settle();
+    expect(mockSavePlayQueue).not.toHaveBeenCalled();
+  });
+
+  it("leaves Aurral's copy alone when the saved queue comes back at launch", async () => {
+    await closeWithQueue();
+
+    // As the app's layout does: the restore is still under way when the sync
+    // starts.
     const restored = restoreSavedQueue();
     startSync();
     await restored;
@@ -392,6 +431,52 @@ describe("saving the queue to Aurral", () => {
 
     expect(enginePlaylist).toEqual(["71", "72", "73"]);
     expect(mockSavePlayQueue).not.toHaveBeenCalled();
+  });
+
+  it("leaves Aurral's copy alone when a song deleted since drops out at launch", async () => {
+    await closeWithQueue();
+    mockFetch.mockImplementation((url: string) =>
+      Promise.resolve({ status: url.includes("/72") ? 404 : 206 }),
+    );
+
+    const restored = restoreSavedQueue();
+    startSync();
+    await restored;
+    await settle();
+
+    expect(queue.removeTracksFromPlaylist).toHaveBeenCalledWith("playlist-1", [
+      "72",
+    ]);
+    expect(mockSavePlayQueue).not.toHaveBeenCalled();
+  });
+
+  it("leaves Aurral's copy alone as iOS loads the restored song, which reports seeks", async () => {
+    await closeWithQueue();
+    startSync();
+    await restoreSavedQueue();
+    moveTo("72");
+    engine.seek(0, 240);
+    engine.stateChange("paused", undefined);
+    engine.seek(61, 240);
+    engine.stateChange("paused", undefined);
+    await settle();
+
+    expect(mockSavePlayQueue).not.toHaveBeenCalled();
+    expect(await readSavedQueue()).toMatchObject({ positionSeconds: 61 });
+  });
+
+  it("sends a restored song moved back to its start", async () => {
+    await closeWithQueue();
+    startSync();
+    await restoreSavedQueue();
+    moveTo("72");
+    await seekTo(0);
+    engine.seek(0, 240);
+    await settle();
+
+    expect(
+      mockSavePlayQueue.mock.calls.map(([save]) => save.positionMs),
+    ).toEqual([0]);
   });
 
   it("sends a change made offline once Aurral is back", async () => {
@@ -451,6 +536,13 @@ describe("picking up another device's queue", () => {
     expect(queue.loadPlaylist).toHaveBeenLastCalledWith("playlist-1", 1);
     expect(player.seek).toHaveBeenLastCalledWith(134);
     expect(player.play).not.toHaveBeenCalled();
+
+    // iOS reports both as it loads the song.
+    moveTo("82");
+    engine.seek(0, 240);
+    engine.seek(134, 240);
+    await settle();
+
     // Taking the queue isn't news to send back.
     expect(mockSavePlayQueue).not.toHaveBeenCalled();
   });

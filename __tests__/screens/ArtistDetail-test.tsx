@@ -265,6 +265,7 @@ jest.mock("@/components/library/ArtistTags", () => {
 });
 
 jest.mock("@/hooks/library/use-library-artist", () => ({
+  ...jest.requireActual("@/hooks/library/use-library-artist"),
   useLibraryArtist: jest.fn(),
   useCanonicalArtist: jest.fn(),
 }));
@@ -475,7 +476,10 @@ beforeEach(() => {
     isLoading: false,
   });
   mockGetCanonicalLibraryPage.mockResolvedValue(tracksPage([]));
-  mockGetPluginActions.mockResolvedValue([NOTE_ARTIST]);
+  mockGetPluginActions.mockResolvedValue({
+    actions: [NOTE_ARTIST],
+    albumGroups: false,
+  });
   mockRunPluginAction.mockResolvedValue("Noted");
   (useHasPermission as jest.Mock).mockReturnValue(() => true);
   consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
@@ -973,6 +977,7 @@ describe("ArtistDetailScreen", () => {
         mockGetArtistPreviewTracks.mockResolvedValue([
           topTrack("dz-1", "Hit Song"),
           topTrack("dz-2", "Rarity"),
+          topTrack("dz-3", "Demo"),
         ]);
       });
 
@@ -993,11 +998,11 @@ describe("ArtistDetailScreen", () => {
         expect(queuedIds()).toEqual(["11", "12"]);
       });
 
-      it("plays top tracks from the tapped row: Library files where it has them, clips elsewhere", async () => {
+      it("plays every top track from the tapped one, with previews of the ones the Library doesn't have", async () => {
         const { findByLabelText } = await renderScreen();
         await fireEvent.press(await findByLabelText("Rarity, preview"));
 
-        expect(queuedIds()).toEqual(["12", "preview:dz-2"]);
+        expect(queuedIds()).toEqual(["12", "preview:dz-2", "preview:dz-3"]);
         expect(mockPlayQueueFrom.mock.calls[0][1]).toBe("preview:dz-2");
         // A tapped song leaves shuffle as it was.
         expect(mockPlayQueueFrom.mock.calls[0][3].shuffle).toBeUndefined();
@@ -1014,13 +1019,18 @@ describe("ArtistDetailScreen", () => {
         mockGetArtistPreviewTracks.mockResolvedValue(
           titles.map((title, index) => topTrack(`dz-${index + 1}`, title)),
         );
+        mockGetArtistQueue.mockResolvedValue(
+          titles.map((title, index) =>
+            queueTrack(`${index + 1}`, title, "First Album"),
+          ),
+        );
         const { findByLabelText, findByText, queryByLabelText } =
           await renderScreen();
 
-        expect(await findByLabelText("Five, preview")).toBeTruthy();
-        expect(queryByLabelText("Six, preview")).toBeNull();
+        expect(await findByLabelText("Five")).toBeTruthy();
+        expect(queryByLabelText("Six")).toBeNull();
 
-        await fireEvent.press(await findByLabelText("One, preview"));
+        await fireEvent.press(await findByLabelText("One"));
         expect(queuedIds()).toHaveLength(7);
 
         await fireEvent.press(await findByText("Show All 7"));
@@ -1727,9 +1737,9 @@ describe("a Library artist with no MBID", () => {
     );
   });
 
-  it("offers no match without permission to add artists", async () => {
+  it("offers no match without permission to edit artist details", async () => {
     (useHasPermission as jest.Mock).mockReturnValue(
-      (permission: string) => permission !== "addArtist",
+      (permission: string) => permission !== "editArtistMetadata",
     );
 
     await renderScreen();

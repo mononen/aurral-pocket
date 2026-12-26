@@ -1,4 +1,5 @@
 import type { QueryKey } from "@tanstack/react-query";
+import type { OwnedTrackLookup } from "@/lib/api/library";
 import type { SharedPlaylistTrack } from "@/lib/types/flow";
 import type {
   LibraryAlbumsParams,
@@ -106,9 +107,14 @@ export const libraryKeys = {
   downloadStatusesAll: () => ["library", "downloadStatuses"] as const,
   downloadStatuses: (albumIds: string) =>
     ["library", "downloadStatuses", albumIds] as const,
+  albumDownloadStatus: (albumId: string) =>
+    ["library", "downloadStatuses", "album", albumId] as const,
   // Every Add to Library shares this mutation key, so each menu can tell which
   // songs are being sent.
   addTrack: () => ["library", "addTrack"] as const,
+  /** The Library's copy of the preview playing, once there is one. */
+  ownedTrack: (track: OwnedTrackLookup | null) =>
+    ["library", "ownedTrack", track] as const,
   /** The Library downloads queued or running, polled while there are any. */
   activeDownloads: () => ["library", "activeDownloads"] as const,
   // Shared the same way, for Delete from Library.
@@ -146,6 +152,7 @@ const LIBRARY_INDEX_LISTS = new Set([
   "tracks",
   "genres",
   "favorites",
+  "ownedTrack",
 ]);
 
 /**
@@ -170,6 +177,7 @@ export const searchKeys = {
   artistsByTag: (tag: string, scope: string) =>
     ["search", "byTag", tag, scope] as const,
   similarArtists: (mbid: string) => ["search", "similar", mbid] as const,
+  libraryTracksAll: () => ["search", "libraryTracks"] as const,
   libraryTracks: (query: string) => ["search", "libraryTracks", query] as const,
   librarySearchAll: () => ["search", "librarySearch"] as const,
   librarySearch: (query: string) => ["search", "librarySearch", query] as const,
@@ -200,22 +208,21 @@ export const activityKeys = {
       filter.cause,
     ] as const,
   counts: () => ["activity", "list", "counts"] as const,
+  downloads: () => ["activity", "list", "downloads"] as const,
 };
 
 export const discoverKeys = {
   feedback: () => ["discover", "feedback"] as const,
   discovery: () => ["discover", "main"] as const,
-  recentlyAdded: () => ["discover", "recentlyAdded"] as const,
   recentReleases: () => ["discover", "recentReleases"] as const,
   // Under the rail's key, so a metadata refresh refetches both.
   releaseFeed: (when: ReleaseWindow) =>
     ["discover", "recentReleases", "feed", when] as const,
-  nearbyShowsAll: () => ["discover", "nearbyShows"] as const,
-  nearbyShows: (zip: string, country: string) =>
-    ["discover", "nearbyShows", zip, country] as const,
+  nearbyShows: () => ["discover", "nearbyShows"] as const,
   editorialShelf: (scope?: EditorialShelfScope) =>
     ["discover", "editorial", "shelf", scope ?? "all"] as const,
   madeForYou: () => ["discover", "editorial", "made-for-you"] as const,
+  editorialPlaylistAll: () => ["discover", "editorial", "playlist"] as const,
   editorialPlaylist: (provider: BrowseProvider, playlistId: string) =>
     ["discover", "editorial", "playlist", provider, playlistId] as const,
   editorialLinks: (
@@ -223,6 +230,18 @@ export const discoverKeys = {
     album?: string | null,
     albumId?: string | null,
   ) => ["discover", "editorial", "links", artist, album, albumId] as const,
+  exploreAll: () => ["discover", "explore"] as const,
+  explore: (category = "home", section?: string) =>
+    ["discover", "explore", category, section ?? null] as const,
+  playlistDirectory: () => ["discover", "explore-directory"] as const,
+  catalogPlaylistSearch: (query: string) =>
+    ["discover", "explore-search", query] as const,
+  community: () => ["discover", "editorial", "community"] as const,
+  exploreArtistsAll: () => ["discover", "explore-artists"] as const,
+  /** One run's artists, so a new set of recommendations starts over. */
+  exploreArtists: (run: string | null) =>
+    ["discover", "explore-artists", run] as const,
+  bridgeSongs: (query: string) => ["discover", "bridge", query] as const,
   trending: () => ["discover", "trending"] as const,
   trendingGenre: (genreId: string) =>
     ["discover", "trending", "genre", genreId] as const,
@@ -259,4 +278,6 @@ export const pluginKeys = {
   actions: () => ["plugins", "actions"] as const,
   // Every run shares this key, so a menu can tell which actions are running.
   run: () => ["plugins", "run"] as const,
+  albumGroups: (albumId: string) =>
+    ["plugins", "album-groups", albumId] as const,
 };

@@ -1,5 +1,15 @@
 import { setAuthToken, setBaseUrl } from "@/lib/api/client";
-import { castCanReachServer, castUrl, castWindow } from "@/lib/player/cast";
+import {
+  castCanReachServer,
+  castSmallerUrl,
+  castUrl,
+  castWindow,
+  onAurralConnect,
+} from "@/lib/player/cast";
+import {
+  forgetPreviewSources,
+  rejectPreviewSource,
+} from "@/lib/player/preview-sources";
 import type { PlayerTrack } from "@/lib/player/track-item";
 
 function song(overrides: Partial<PlayerTrack> = {}): PlayerTrack {
@@ -45,6 +55,66 @@ describe("castUrl", () => {
     const url = "https://preview.example/9.mp3";
     expect(castUrl(song({ streamPath: null, url }))).toBe(url);
   });
+
+  describe("of a song the Library doesn't have", () => {
+    const preview = song({
+      streamPath: null,
+      url: "https://test.example/clips/77?token=t",
+      isPreview: true,
+      clipPath: "/clips/77",
+    });
+
+    afterEach(() => forgetPreviewSources());
+
+    it("waits until Aurral says what it plays, as the device keeps what it's given first", () => {
+      expect(castUrl(preview)).toBeNull();
+    });
+
+    it("sends its clip once the whole song has failed", () => {
+      rejectPreviewSource(preview, "full");
+      expect(castUrl(preview)).toBe("https://test.example/clips/77?token=t");
+    });
+  });
+});
+
+describe("castSmallerUrl", () => {
+  const mp3 =
+    "https://test.example/api/library/stream/12/77?format=mp3&maxBitRate=320&token=t#type=audio/mpeg";
+
+  it.each([
+    ["FLAC", null],
+    ["ALAC", null],
+    // A file without a label could be lossless.
+    [null, null],
+    ["MP3", 1411],
+  ])("sends %s at %s kbps as MP3 320", (audioFormat, bitrateKbps) => {
+    expect(castSmallerUrl(song({ audioFormat, bitrateKbps }))).toBe(mp3);
+  });
+
+  it.each([
+    ["MP3", null],
+    ["AAC", 256],
+    ["FLAC", 320],
+    // DSD already goes as MP3 320.
+    ["DSF", null],
+  ])("keeps %s at %s kbps as it is", (audioFormat, bitrateKbps) => {
+    expect(castSmallerUrl(song({ audioFormat, bitrateKbps }))).toBeUndefined();
+  });
+
+  it("keeps a preview clip as it is", () => {
+    const url = "https://preview.example/9.mp3";
+    expect(castSmallerUrl(song({ streamPath: null, url }))).toBeUndefined();
+  });
+});
+
+it.each([
+  ["https://home-server.aurral.dev", true],
+  ["https://AURRAL.DEV:443", true],
+  ["https://music.example", false],
+  ["https://aurral.dev.example", false],
+  ["https://notaurral.dev", false],
+])("tells %s is on Aurral Connect: %s", (url, connect) => {
+  expect(onAurralConnect(url)).toBe(connect);
 });
 
 describe("castWindow", () => {

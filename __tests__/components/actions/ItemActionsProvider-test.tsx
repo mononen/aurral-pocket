@@ -43,7 +43,9 @@ jest.mock("@/lib/api/discovery-feedback", () => ({
 }));
 
 jest.mock("@/lib/api/plugins", () => ({
-  getPluginActions: jest.fn(() => Promise.resolve([])),
+  getPluginActions: jest.fn(() =>
+    Promise.resolve({ actions: [], albumGroups: false }),
+  ),
   runPluginAction: jest.fn(),
 }));
 
@@ -386,7 +388,7 @@ describe("album sheet", () => {
     {
       album: "saved on the phone",
       saved: { state: "saved", item: { kind: "album", tracks: [] } },
-      shows: ["Play Next", "Add to Queue", "Remove from Phone"],
+      shows: ["Play Next", "Add to Queue", "Remove from Phone", "Go to Artist"],
     },
     { album: "not saved", saved: null, shows: ["Not saved on this phone."] },
   ])(
@@ -400,7 +402,7 @@ describe("album sheet", () => {
       for (const text of shows) {
         expect(await screen.findByText(text)).toBeTruthy();
       }
-      for (const text of ["Start Radio", "Add to Favorites", "Go to Artist"]) {
+      for (const text of ["Start Radio", "Add to Favorites"]) {
         expect(screen.queryByText(text)).toBeNull();
       }
     },

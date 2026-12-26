@@ -44,7 +44,6 @@ type ActivityRowProps = {
   item: ActivityItem;
   downloadEntry?: DownloadStatusEntry;
   hasActions: boolean;
-  canPreview: boolean;
   showTracks: boolean;
   onPress?: () => void;
   onLongPress: () => void;
@@ -54,7 +53,6 @@ export const ActivityRow = React.memo(function ActivityRow({
   item,
   downloadEntry,
   hasActions,
-  canPreview,
   showTracks,
   onPress,
   onLongPress,
@@ -83,7 +81,7 @@ export const ActivityRow = React.memo(function ActivityRow({
 
   const content = (
     <>
-      <ActivityThumb item={item} canPreview={canPreview} />
+      <ActivityThumb item={item} />
       <View style={styles.meta}>
         <Text
           variant="body"
@@ -142,7 +140,9 @@ export const ActivityRow = React.memo(function ActivityRow({
           />
         </Pressable>
         {showTracks ? (
-          <ActivityAlbumTracks tracks={item.children} canPreview={canPreview} />
+          <View style={[styles.tracks, { borderTopColor: colors.separator }]}>
+            <ActivityAlbumTracks tracks={item.children} review />
+          </View>
         ) : null}
       </Card>
     );
@@ -161,6 +161,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 12,
     padding: 10,
+  },
+  tracks: {
+    marginHorizontal: 10,
+    paddingVertical: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   pressed: {
     opacity: 0.8,

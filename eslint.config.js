@@ -13,6 +13,8 @@ module.exports = defineConfig([
       "ios/**",
       "android/**",
       "node_modules/**",
+      // Upstream's code in upstream's style, so its updates merge cleanly
+      "modules/react-native-nitro-player/**",
     ],
   },
   {

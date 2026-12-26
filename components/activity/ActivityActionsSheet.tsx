@@ -4,17 +4,19 @@ import { ActionsSheet } from "@/components/actions/ActionsSheet";
 import type { Sheet } from "@/components/ui/AppSheet";
 import { SheetAction } from "@/components/ui/SheetAction";
 import { Text } from "@/components/ui/Text";
-import { useHasPermission } from "@/hooks/auth/use-has-permission";
+import { useAuth } from "@/contexts/auth-context";
 import { useActivityJobControls } from "@/hooks/activity/use-activity-job-controls";
-import { useCancelAurralAlbum } from "@/hooks/activity/use-cancel-aurral-album";
+import {
+  confirmStopAlbum,
+  useCancelAurralAlbum,
+} from "@/hooks/activity/use-cancel-aurral-album";
 import {
   confirmStopDownload,
   useRetryTrackDownload,
   useStopTrackDownload,
 } from "@/hooks/flow/use-track-job-controls";
 import { Fonts } from "@/constants/theme";
-import { stoppableAlbumId } from "@/lib/activity-views";
-import { confirmDestructive } from "@/lib/feedback";
+import { canStopAlbum, stoppableAlbumId } from "@/lib/activity-views";
 import type { DownloadStatusValue } from "@/lib/types/library";
 import type { ActivityItem } from "@/lib/types/activity";
 import { useColors } from "@/hooks/use-colors";
@@ -31,7 +33,7 @@ export function ActivityActionsSheet({
   downloadStatus,
 }: RequestActionsSheetProps) {
   const colors = useColors();
-  const hasPermission = useHasPermission();
+  const { user } = useAuth();
   const cancelMutation = useCancelAurralAlbum();
   const stopTrackMutation = useStopTrackDownload();
   const retryTrackMutation = useRetryTrackDownload();
@@ -42,20 +44,15 @@ export function ActivityActionsSheet({
   const libraryAlbumId = request
     ? stoppableAlbumId(request, downloadStatus)
     : null;
-  const canStop = !!libraryAlbumId && hasPermission("addAlbum");
+  const canStop = !!libraryAlbumId && !!request && canStopAlbum(request, user);
 
   const close = () => sheet.close();
 
   const handleStop = () => {
     if (!request || !libraryAlbumId || !canStop) return;
-    confirmDestructive({
-      title: request.albumName
-        ? `Stop Downloading “${request.albumName}”?`
-        : "Stop Downloading This Album?",
-      confirm: "Stop",
-      onConfirm: () =>
-        cancelMutation.mutate(libraryAlbumId, { onSettled: close }),
-    });
+    confirmStopAlbum(request.albumName, () =>
+      cancelMutation.mutate(libraryAlbumId, { onSettled: close }),
+    );
   };
 
   const handleRetryTrack = () => {
@@ -98,7 +95,7 @@ export function ActivityActionsSheet({
         />
       )}
 
-      {trackJob && (
+      {trackJob?.canRetry && (
         <SheetAction
           icon="refresh"
           label={trackJob.restarts ? "Restart Download" : "Retry Download"}

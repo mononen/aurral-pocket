@@ -121,7 +121,10 @@ export type Album = {
   userFavorite?: boolean;
   /** Canonical read path only. See CanonicalAlbumItem. */
   coverUrl?: string;
-  /** Whole-library album pages and favorites only. The library artist's MBID. */
+  /**
+   * Whole-library album pages, favorites and the one-album read only. The
+   * library artist's MBID.
+   */
   artistMbid?: string;
 };
 
@@ -153,7 +156,10 @@ export type Track = {
    * scanner recorded one.
    */
   bitrateKbps?: number | null;
-  /** Canonical read path only. The file's length, when the scanner read one. */
+  /**
+   * Canonical read path only. The file's length, or MusicBrainz's for a track
+   * the Library has no file for.
+   */
   durationMs?: number | null;
   /** Canonical read path only. The scanners that found this track. */
   sources?: LibrarySource[];
@@ -236,6 +242,25 @@ export type DownloadStatusValue = LidarrDownloadStatus | AurralAlbumStatus;
 export type DownloadStatusEntry = {
   status: DownloadStatusValue;
   releaseDate?: string | null;
+  counts?: DownloadStatusCounts;
+  /**
+   * Whether this account may stop any of the download: an admin, or whoever
+   * asked for it. Only the read of a single album says.
+   */
+  canCancel?: boolean;
+};
+
+/**
+ * An album's monitored songs by where they stand. `done` ones have downloaded
+ * and wait for the scan that makes them `available`.
+ */
+export type DownloadStatusCounts = {
+  total: number;
+  available: number;
+  pending: number;
+  downloading: number;
+  done: number;
+  cancel_requested: number;
 };
 
 /**
@@ -442,8 +467,14 @@ export type CanonicalTrackItem = {
   mbid?: string | null;
   title?: string;
   artistName?: string;
-  /** The file's tags as the scanner read them. A wanted track has none. */
-  metadata?: { tags?: { discsubtitle?: string | string[] } } | null;
+  /**
+   * The file's tags as the scanner read them. A wanted track has none, and
+   * carries MusicBrainz's length instead.
+   */
+  metadata?: {
+    durationMs?: number | null;
+    tags?: { discsubtitle?: string | string[] };
+  } | null;
   albums?: {
     albumId: number | string;
     discNumber?: number | null;

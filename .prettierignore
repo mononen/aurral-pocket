@@ -1,2 +1,4 @@
 # Vendored from Aurral by scripts/sync-automix.mjs; keep byte-identical.
 lib/automix/
+# Upstream code in upstream style, so its updates merge cleanly (see its POCKET.md)
+modules/react-native-nitro-player/

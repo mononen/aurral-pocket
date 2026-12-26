@@ -1,6 +1,7 @@
 import { ArtistBioSection } from "@/components/artist/ArtistBioSection";
 import { ArtistFavoritesRow } from "@/components/artist/ArtistFavoritesRow";
 import { ArtistLibraryControl } from "@/components/artist/ArtistLibraryControl";
+import { ArtistPageScroll } from "@/components/artist/ArtistPageScroll";
 import { DiscographySection } from "@/components/artist/DiscographySection";
 import {
   MatchArtistSheet,
@@ -19,7 +20,6 @@ import { useItemActions } from "@/components/actions/item-actions-context";
 import { libraryAlbumTarget } from "@/components/actions/targets";
 import { AddArtistSheet } from "@/components/search/AddArtistSheet";
 import { useSheet } from "@/components/ui/AppSheet";
-import { HAS_LIQUID_GLASS } from "@/constants/navigation";
 import { nativeIcon } from "@/constants/icons";
 import { songsToPlayerTracks } from "@/hooks/library/album-track-context";
 import { useAlbumsWithTypes } from "@/hooks/library/use-albums-with-types";
@@ -94,17 +94,9 @@ import {
   type ReactNode,
 } from "react";
 import { RefreshControl, View } from "react-native";
-import Animated, {
-  useAnimatedScrollHandler,
-  useSharedValue,
-} from "react-native-reanimated";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { usePullToRefresh } from "@/hooks/use-pull-to-refresh";
 import { useBackSwipeStrip } from "@/hooks/use-back-swipe-strip";
 import { useColors } from "@/hooks/use-colors";
-import { useHeroBleed } from "@/hooks/use-hero-bleed";
-import { useSidePadding } from "@/hooks/use-side-insets";
-import { ScrollHeaderTitle } from "@/components/detail/ScrollHeaderTitle";
 
 function sortByDate(albums: Album[]): Album[] {
   return albums.slice().sort((a, b) => {
@@ -136,9 +128,6 @@ export function ArtistDetailLayout({
   onSimilarArtistPress,
 }: ArtistDetailLayoutProps) {
   const colors = useColors();
-  const insets = useSafeAreaInsets();
-  // The hero photo runs under the side rail; the sections stay beside it.
-  const sidePadding = useSidePadding();
   const queryClient = useQueryClient();
   const router = useRouter();
   useBackSwipeStrip();
@@ -225,7 +214,8 @@ export function ArtistDetailLayout({
       name: libraryArtist?.artistName || artistName,
     });
 
-  const canMatch = inLibrary && hasPermission("addArtist") && !!canonicalArtist;
+  const canMatch =
+    inLibrary && hasPermission("editArtistMetadata") && !!canonicalArtist;
   const [matching, setMatching] = useState(false);
   const handleMatched = useCallback(
     (result: ArtistMatchResult) => {
@@ -428,10 +418,18 @@ export function ArtistDetailLayout({
       const items = mbid
         ? queueTracksToPlayerTracks(artistQueue ?? [])
         : songsToPlayerTracks(artistSongs ?? [], queryClient);
-      const context = artistPlayerContext(artistName, mbid);
+      const context = artistPlayerContext(artistName, mbid, artistRef);
       void startQueue(items, context, { shuffled });
     },
-    [artistQueue, artistSongs, artistName, mbid, queryClient, startQueue],
+    [
+      artistQueue,
+      artistSongs,
+      artistName,
+      mbid,
+      artistRef,
+      queryClient,
+      startQueue,
+    ],
   );
 
   const pageLayout = useArtistPageLayout();
@@ -475,18 +473,6 @@ export function ArtistDetailLayout({
     });
   }, [startRadio, canonicalArtist?.id, libraryArtistId, mbid, artistName]);
 
-  // With Liquid Glass the scroll view insets below the header, as the album
-  // page does, and the hero bleeds back up under it. iOS then sees the page at
-  // its top edge and leaves the photo unblurred until it scrolls. The offset
-  // starts at minus the header's height, so the scroll position adds it back.
-  const heroBleed = useHeroBleed();
-  const scrollY = useSharedValue(0);
-  const scrollHandler = useAnimatedScrollHandler({
-    onScroll: (event) => {
-      scrollY.value = event.contentOffset.y + heroBleed;
-    },
-  });
-
   // The page's sections, drawn in the order Settings › Artist Page keeps.
   const pageSections: Record<ArtistPageSectionId, ReactNode> = {
     tags: mbid ? <ArtistTags mbid={mbid} /> : null,
@@ -515,8 +501,6 @@ export function ArtistDetailLayout({
         songs={songs.songs}
         isLoading={songs.isLoading}
         itemIds={songs.itemIds}
-        currentId={songs.currentId}
-        isPlaying={songs.isPlaying}
         onPlayFrom={songs.playFrom}
         onOpenActions={songs.openActions}
         onQueue={songs.queueAt}
@@ -603,7 +587,6 @@ export function ArtistDetailLayout({
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
-      <ScrollHeaderTitle name={artistName} scrollY={scrollY} />
       <Stack.Toolbar placement="right">
         <Stack.Toolbar.Menu
           icon={nativeIcon("more")}
@@ -660,16 +643,8 @@ export function ArtistDetailLayout({
           ) : null}
         </Stack.Toolbar.Menu>
       </Stack.Toolbar>
-      <Animated.ScrollView
-        contentInsetAdjustmentBehavior={
-          HAS_LIQUID_GLASS ? "automatic" : undefined
-        }
-        contentContainerStyle={{
-          // The automatic inset already clears the tab bar.
-          paddingBottom: (HAS_LIQUID_GLASS ? 0 : insets.bottom) + 16,
-        }}
-        onScroll={scrollHandler}
-        scrollEventThrottle={16}
+      <ArtistPageScroll
+        artistName={artistName}
         // Always there: React Native puts a refresh control before the content
         // on iOS and around the scroll view on Android, so one added once the
         // Library lookup answered rebuilt the whole page. Only a Library
@@ -682,8 +657,7 @@ export function ArtistDetailLayout({
             tintColor="transparent"
           />
         }
-      >
-        <View style={{ marginTop: -heroBleed }}>
+        hero={(scrollY) => (
           <ArtistHero
             artist={{ mbid: mbid ?? "", artistName, coverUrl: artistCoverUrl }}
             coverPending={coverPending}
@@ -718,16 +692,14 @@ export function ArtistDetailLayout({
               addArtistSheet.present();
             }}
           />
-        </View>
-
-        <View style={sidePadding}>
-          {pageSectionOrder.map((section) =>
-            section.enabled ? (
-              <Fragment key={section.id}>{pageSections[section.id]}</Fragment>
-            ) : null,
-          )}
-        </View>
-      </Animated.ScrollView>
+        )}
+      >
+        {pageSectionOrder.map((section) =>
+          section.enabled ? (
+            <Fragment key={section.id}>{pageSections[section.id]}</Fragment>
+          ) : null,
+        )}
+      </ArtistPageScroll>
 
       {/* Kept once the artist is in, so the sheet can finish closing. */}
       {mbid ? (

@@ -1,6 +1,6 @@
 import { Cast, type TrackItem } from "react-native-nitro-player";
 import { IS_ANDROID } from "@/constants/platform";
-import { castUrl, castWindow } from "@/lib/player/cast";
+import { castSmallerUrl, castUrl, castWindow } from "@/lib/player/cast";
 import {
   castAvailable,
   castRouteDevice,
@@ -11,6 +11,7 @@ import {
   setRelayToCastDevice,
 } from "@/lib/player/cast-relay";
 import {
+  type CastQuality,
   getPlaybackSettings,
   playbackSettingsReady,
   setPlaybackSettings,
@@ -26,6 +27,10 @@ import {
   castFailedListeners,
   publishCastDevice,
 } from "@/lib/player/player-store";
+import {
+  findPreviewSource,
+  knownPreviewSource,
+} from "@/lib/player/preview-sources";
 import { queueEntryId } from "@/lib/player/track-item";
 import { engineArtwork } from "@/lib/player/track-sources";
 import { connectCastDevice, stopCastDiscovery } from "@/modules/cast-devices";
@@ -133,15 +138,31 @@ function supplyCastUrls(around: string | null): void {
     player.repeatMode === "all",
   );
   if (tracks.length === 0) return;
-  const urls = routeCastUrls(
-    tracks.map((item) => ({
-      id: queueEntryId(item),
-      url: castUrl(item),
-      artwork: engineArtwork(item),
-    })),
-  );
+  askForPreview(around);
+  const ready = tracks.flatMap((item) => {
+    const url = castUrl(item);
+    return url === null
+      ? []
+      : {
+          id: queueEntryId(item),
+          url,
+          smaller: castSmallerUrl(item),
+          artwork: engineArtwork(item),
+        };
+  });
+  if (ready.length === 0) return;
+  const urls = routeCastUrls(ready);
   if (urls instanceof Promise) void urls.then(giveCastUrls);
   else giveCastUrls(urls);
+}
+
+/** Looks up what the device's current preview plays, then sends its URL. */
+function askForPreview(entryId: string | null): void {
+  const item = player.queueOrder[entryIndex(entryId)];
+  if (!item?.isPreview || knownPreviewSource(item)) return;
+  void findPreviewSource(item).then((source) => {
+    if (source) supplyCastUrls(entryId);
+  });
 }
 
 function giveCastUrls(urls: Record<string, string> | null): void {
@@ -172,6 +193,12 @@ export async function lookForCastDevices(): Promise<void> {
   await playbackSettingsReady();
   if (!getPlaybackSettings().googleCast || !castAvailable()) return;
   await Cast.configure();
+}
+
+/** On a device playing, the songs after the current one follow it. */
+export function setCastQuality(castQuality: CastQuality): void {
+  setPlaybackSettings({ castQuality });
+  if (player.casting) sendCastUrls();
 }
 
 /** On the device playing, only the songs after the current one follow it. */

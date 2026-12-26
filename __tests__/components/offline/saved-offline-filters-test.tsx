@@ -12,18 +12,15 @@ jest.mock("@shopify/flash-list", () => {
 jest.mock("@/components/library/CoverArtImage", () => ({
   CoverArtImage: () => null,
 }));
-// A genre's Play row; these screens render with no query client.
-jest.mock("@/hooks/library/use-play-library-songs", () => ({
-  ...jest.requireActual("@/hooks/library/use-play-library-songs"),
-  usePlayLibrarySongs: () => ({
-    playSongs: jest.fn(),
-    readAndPlay: jest.fn(),
-    isLoading: false,
-  }),
+jest.mock("@/lib/player/player", () => ({
+  ...jest.requireActual("@/lib/player/player"),
+  playQueueFrom: jest.fn(() => Promise.resolve(true)),
 }));
 jest.mock("@/components/flow/CollectionArtwork", () => ({
   CollectionArtwork: () => null,
 }));
+
+jest.mock("@/hooks/use-view-mode", () => require("@/test-support/view-mode"));
 
 jest.mock("@/hooks/auth/use-has-permission", () => ({
   useHasPermission: () => () => true,
@@ -110,17 +107,27 @@ jest.mock("@/hooks/flow", () => ({
   },
 }));
 
-import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render as renderScreen,
+  screen,
+} from "@testing-library/react-native";
 import { AlbumsGridScreen } from "@/components/artist/AlbumsGridScreen";
 import { LibraryAlbumsScreen } from "@/components/library/LibraryAlbumsScreen";
 import LibraryPlaylistsScreen from "@/app/(app)/(tabs)/(library)/playlists";
 import { setAuthToken, setBaseUrl } from "@/lib/api/client";
 import {
+  applyFavorites,
   forgetSavedLibrary,
   saveAlbum,
   savePlaylist,
+  setFavoritesSave,
   setSavedLibraryUser,
 } from "@/lib/offline/saved-library";
+import { playQueueFrom } from "@/lib/player/player";
 import { downloads } from "@/test-support/expo-file-system";
 import type { FlowJob, SharedPlaylist } from "@/lib/types/flow";
 import type { Album, Track } from "@/lib/types/library";
@@ -130,6 +137,24 @@ async function settle() {
   for (let i = 0; i < 5; i++) {
     await new Promise((resolve) => setImmediate(resolve));
   }
+}
+
+async function finishDownloads() {
+  await settle();
+  while (downloads.length > 0) {
+    downloads.shift()!.finish(1_000);
+    await settle();
+  }
+}
+
+/** Renders inside a query client, as the app always does. */
+function render(ui: ReactNode) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  return renderScreen(
+    <QueryClientProvider client={client}>{ui}</QueryClientProvider>,
+  );
 }
 
 function album(id: string, albumName: string): Album {
@@ -206,11 +231,7 @@ async function saveEverything() {
     playlist: playlist("pl-1", "Road Trip"),
     jobs: [{ id: "job-1", status: "done" } as FlowJob],
   });
-  await settle();
-  while (downloads.length > 0) {
-    downloads.shift()!.finish(1_000);
-    await settle();
-  }
+  await finishDownloads();
 }
 
 async function pick(label: string) {
@@ -290,6 +311,39 @@ describe("Library › Albums", () => {
   });
 });
 
+describe("Favorite Albums", () => {
+  it("with no connection, lists only the favorite albums on the phone and plays their files", async () => {
+    await setFavoritesSave("songs-and-albums");
+    await applyFavorites({
+      songs: [],
+      albums: [
+        {
+          ref: "15",
+          route: route("Amnesiac"),
+          album: album("15", "Amnesiac"),
+          tracks: [track("91")],
+        },
+      ],
+    });
+    await finishDownloads();
+    mockOffline = true;
+
+    await render(<LibraryAlbumsScreen favorites />);
+
+    expect(screen.getByText("Amnesiac")).toBeTruthy();
+    // Saved by hand, and not favorites.
+    expect(screen.queryByText("Kid A")).toBeNull();
+
+    await pick("Play Favorite Albums");
+
+    const [queue, , context] = (playQueueFrom as jest.Mock).mock.calls[0];
+    expect(queue.map((item: { title: string }) => item.title)).toEqual([
+      "Track 91",
+    ]);
+    expect(context).toMatchObject({ albumTitle: "Favorite Albums" });
+  });
+});
+
 describe("Artist › Albums", () => {
   it("narrows the artist's albums to the saved ones", async () => {
     await render(<AlbumsGridScreen />);
@@ -334,5 +388,20 @@ describe("Library › Playlists", () => {
       pathname: "/playlist/[id]",
       params: { id: "pl-1" },
     });
+  });
+
+  it("with no connection, shows the saved playlists as a grid too", async () => {
+    mockOffline = true;
+    await render(<LibraryPlaylistsScreen />);
+    expect(screen.getByText("Playlist")).toBeTruthy();
+
+    await pick("Grid");
+
+    // A card has no kind chip, and keeps the saved mark.
+    expect(screen.queryByText("Playlist")).toBeNull();
+    expect(screen.getByText("Road Trip")).toBeTruthy();
+    expect(screen.getByText("1 track")).toBeTruthy();
+    expect(screen.getByLabelText("Saved offline")).toBeTruthy();
+    expect(screen.queryByText("Gym")).toBeNull();
   });
 });

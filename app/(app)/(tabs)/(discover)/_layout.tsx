@@ -2,10 +2,11 @@ import { Stack } from "expo-router";
 import { MiniPlayerHost } from "@/components/player/MiniPlayerHost";
 import { TabStack } from "@/components/navigation/TabStack";
 import {
+  albumsScreen,
   artistScreens,
   discoverScreens,
 } from "@/components/navigation/tab-screens";
-import { useColors } from "@/hooks/use-colors";
+import { useHeaderColors } from "@/hooks/use-colors";
 
 // A link that opens one of this tab's pages keeps the tab's home beneath it.
 export const unstable_settings = {
@@ -13,7 +14,7 @@ export const unstable_settings = {
 };
 
 export default function DiscoverLayout() {
-  const colors = useColors();
+  const colors = useHeaderColors();
 
   return (
     <MiniPlayerHost>
@@ -25,6 +26,7 @@ export default function DiscoverLayout() {
             headerLargeTitleEnabled: true,
           }}
         />
+        {albumsScreen(colors)}
         {artistScreens(colors)}
         {discoverScreens(colors)}
       </TabStack>

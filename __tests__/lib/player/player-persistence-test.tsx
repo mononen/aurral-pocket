@@ -25,6 +25,7 @@ jest.mock("@/lib/offline/saved-library", () => ({
   canPlayNow: (id: string) => !mockPhone.offline || mockPhone.saved.has(id),
   savedLibraryReady: () => Promise.resolve(),
   savedTranscode: () => undefined,
+  savedCopyQuality: () => undefined,
   isSavedFilePath: (id: string, path: string) =>
     mockPhone.saved.get(id) === path,
   onSavedFilesChange: () => () => {},
@@ -122,6 +123,39 @@ function savedRecord(overrides: Record<string, unknown> = {}) {
     repeat: "off",
     ...overrides,
   });
+}
+
+/** The ids from `first` through `last`. */
+function songIds(first: number, last: number): string[] {
+  return Array.from({ length: last - first + 1 }, (_, index) =>
+    String(first + index),
+  );
+}
+
+/** A queue of `length` songs from id 100 up, left at 110. */
+function longRecord(length: number): string {
+  const [item] = JSON.parse(savedRecord()).items;
+  return savedRecord({
+    items: songIds(100, 99 + length).map((id) => ({
+      ...item,
+      id,
+      streamPath: `/library/stream/12/${id}`,
+    })),
+    originalIds: [],
+    currentId: "110",
+  });
+}
+
+const STREAMED_ID = /\/library\/stream\/12\/(\d+)/;
+
+/**
+ * The songs the server was asked for a byte of, to see if they still stream.
+ * Not the HEAD requests that ask how loud the next ones are.
+ */
+function idsAskedAbout(): (string | undefined)[] {
+  return mockFetch.mock.calls
+    .filter(([, init]) => init.headers.Range)
+    .map(([url]) => STREAMED_ID.exec(url)?.[1]);
 }
 
 function flush(): Promise<void> {
@@ -511,6 +545,92 @@ describe("saving the queue", () => {
   });
 });
 
+describe("songs the Library doesn't have", () => {
+  const PREVIEW = {
+    id: "dz-1",
+    title: "Idioteque",
+    artist: "Radiohead",
+    album: "Kid A",
+    duration: 309,
+    url: "https://test.example/clips/1?token=test-token-123",
+    artwork: null,
+    streamPath: null,
+    coverPath: null,
+    trackMbid: null,
+    artistMbid: null,
+    albumMbid: null,
+    favorite: null,
+    isPreview: true,
+    clipPath: "/clips/1",
+  };
+
+  it("writes them with where their clip is, and never the token", async () => {
+    await facade.playQueueFrom([PREVIEW], "dz-1", album);
+    await flush();
+
+    expect(lastSavedQueue()).toMatchObject({
+      items: [
+        {
+          id: "dz-1",
+          streamPath: null,
+          clipPath: "/clips/1",
+          isPreview: true,
+          duration: 309,
+        },
+      ],
+      currentId: "dz-1",
+    });
+    expect(JSON.stringify(lastSavedQueue())).not.toContain("test-token");
+  });
+
+  it("brings them back paused, with nothing asked until a tap on play", async () => {
+    const { url, ...saved } = PREVIEW;
+    const [library] = JSON.parse(savedRecord()).items;
+    mockStorage.getItem.mockResolvedValue(
+      savedRecord({
+        items: [saved, library],
+        originalIds: ["dz-1", "71"],
+        currentId: "dz-1",
+      }),
+    );
+    const player = await freshFacade();
+
+    await expect(player.restoreSavedQueue()).resolves.toBe(true);
+    await flush();
+
+    expect(queuedTracks()).toEqual([
+      expect.objectContaining({ id: "dz-1", url: "" }),
+      expect.objectContaining({ id: "71" }),
+    ]);
+    expect(mockPlayer.play).not.toHaveBeenCalled();
+    expect(mockFetch.mock.calls.map(([asked]) => asked)).not.toContainEqual(
+      expect.stringMatching(/previews|clips/),
+    );
+  });
+
+  it("finds a clip for one saved by a version that streamed it as a playlist's", async () => {
+    const { url, clipPath, ...saved } = PREVIEW;
+    mockStorage.getItem.mockResolvedValue(
+      savedRecord({
+        items: [{ ...saved, streamPath: "/playlists/stream/job-1" }],
+        originalIds: ["dz-1"],
+        currentId: "dz-1",
+      }),
+    );
+    const player = await freshFacade();
+
+    await player.restoreSavedQueue();
+    await flush();
+
+    expect(lastSavedQueue().items).toEqual([
+      expect.objectContaining({
+        streamPath: null,
+        clipPath: "/api/deezer/preview?artist=Radiohead&track=Idioteque",
+      }),
+    ]);
+  });
+});
+
 describe("restoring the queue", () => {
   it("brings the queue back paused at the saved position", async () => {
     mockStorage.getItem.mockResolvedValue(savedRecord());
@@ -674,7 +794,7 @@ describe("restoring the queue", () => {
     );
   });
 
-  it("keeps a track's favorite, album page, quality and length through a restart", async () => {
+  it("keeps a track's favorite, Library song, album page, quality and length through a restart", async () => {
     mockStorage.getItem.mockResolvedValue(
       JSON.stringify({
         ...JSON.parse(savedRecord()),
@@ -682,6 +802,7 @@ describe("restoring the queue", () => {
           id: item.id,
           streamPath: item.streamPath,
           favorite: { kind: "flow-song", key: `flow-1:${item.id}` },
+          librarySong: { libraryAlbumId: "12", libraryTrackId: item.id },
           albumRef: "canonical-album-12",
           audioFormat: "FLAC",
           bitrateKbps: 1042,
@@ -698,12 +819,26 @@ describe("restoring the queue", () => {
       expect.objectContaining({
         id: "72",
         favorite: { kind: "flow-song", key: "flow-1:72" },
+        librarySong: { libraryAlbumId: "12", libraryTrackId: "72" },
         albumRef: "canonical-album-12",
         audioFormat: "FLAC",
         bitrateKbps: 1042,
         duration: 252,
       }),
     );
+  });
+
+  it("keeps the page the queue was started from through a restart", async () => {
+    const page = { pathname: "/flow/[id]", params: { id: "flow-1" } };
+    mockStorage.getItem.mockResolvedValue(
+      savedRecord({ album: { ...album, page } }),
+    );
+    const player = await freshFacade();
+
+    await player.restoreSavedQueue();
+    await flush();
+
+    expect(lastSavedQueue().album).toMatchObject({ page });
   });
 
   it("keeps a station and the tracks Autoplay queued through a restart", async () => {
@@ -770,9 +905,19 @@ describe("restoring the queue", () => {
     );
     const player = await freshFacade();
 
-    await expect(player.restoreSavedQueue()).resolves.toBe(true);
+    await player.restoreSavedQueue();
+    await flush();
 
-    expect(queuedIds()).toEqual(["71", "72"]);
+    expect(mockQueue.removeTracksFromPlaylist).toHaveBeenCalledWith(
+      "playlist-1",
+      ["73"],
+    );
+    expect(mockPlayer.playSong).not.toHaveBeenCalled();
+    expect(lastSavedQueue()).toMatchObject({
+      items: [{ id: "71" }, { id: "72" }],
+      currentId: "72",
+      positionSeconds: 96,
+    });
   });
 
   it("keeps every track when the server cannot be reached", async () => {
@@ -781,11 +926,13 @@ describe("restoring the queue", () => {
     const player = await freshFacade();
 
     await expect(player.restoreSavedQueue()).resolves.toBe(true);
+    await flush();
 
     expect(queuedTracks()).toHaveLength(3);
+    expect(mockQueue.removeTracksFromPlaylist).not.toHaveBeenCalled();
   });
 
-  it("starts at the head when the saved track is one of the dropped", async () => {
+  it("moves on to the next track, paused, when the server no longer has the saved one", async () => {
     mockStorage.getItem.mockResolvedValue(savedRecord());
     mockFetch.mockImplementation((url: string) =>
       Promise.resolve({ status: url.includes("/72") ? 404 : 206 }),
@@ -793,9 +940,18 @@ describe("restoring the queue", () => {
     const player = await freshFacade();
 
     await player.restoreSavedQueue();
+    await flush();
 
-    expect(mockQueue.loadPlaylist).toHaveBeenCalledWith("playlist-1", 0);
-    expect(mockPlayer.seek).not.toHaveBeenCalled();
+    expect(mockPlayer.playSong).toHaveBeenCalledWith("73", "playlist-1");
+    expect(mockPlayer.play).not.toHaveBeenCalled();
+    expect(mockQueue.removeTracksFromPlaylist).toHaveBeenCalledWith(
+      "playlist-1",
+      ["72"],
+    );
+    expect(lastSavedQueue()).toMatchObject({
+      currentId: "73",
+      positionSeconds: 0,
+    });
   });
 
   it("streams a restored queue as Aurral's MP4 copies on iOS once the server lists them", async () => {
@@ -846,9 +1002,7 @@ describe("restoring the queue", () => {
         ["72", `${STREAM_ROOT}/library/stream/12/72?token=restored-token`],
         ["73", "/files/73.flac"],
       ]);
-      // A saved track plays from the phone, so the server isn't asked.
-      expect(mockFetch).toHaveBeenCalledTimes(1);
-      expect(mockFetch.mock.calls[0][0]).toContain("/72");
+      expect(mockFetch).not.toHaveBeenCalled();
 
       // The restore left 72 paused. Play goes to the next saved track.
       expect(mockPlayer.playSong).not.toHaveBeenCalled();
@@ -867,10 +1021,165 @@ describe("restoring the queue", () => {
     mockFetch.mockResolvedValue({ status: 404 });
     const player = await freshFacade();
 
-    await expect(player.restoreSavedQueue()).resolves.toBe(false);
+    await player.restoreSavedQueue();
+    await flush();
 
-    expect(mockQueue.createPlaylist).not.toHaveBeenCalled();
+    expect(player.hasQueue()).toBe(false);
+    expect(deletedPlaylistIds()).toEqual(["playlist-1"]);
     expect(mockStorage.removeItem).toHaveBeenCalledWith(QUEUE_KEY);
+  });
+
+  it("plays what's tapped at once while the server is slow to answer", async () => {
+    mockStorage.getItem.mockResolvedValue(savedRecord());
+    let giveUp = () => {};
+    mockFetch.mockReturnValue(
+      new Promise((_, reject) => {
+        giveUp = () => reject(new Error("timed out"));
+      }),
+    );
+    mockQueue.createPlaylist
+      .mockResolvedValueOnce("playlist-1")
+      .mockResolvedValueOnce("playlist-2");
+    const player = await freshFacade();
+
+    await expect(player.restoreSavedQueue()).resolves.toBe(true);
+    await player.playAlbumFromTrack(albumTracks, albumTracks[2], album);
+
+    expect(mockQueue.loadPlaylist).toHaveBeenLastCalledWith("playlist-2", 2);
+    expect(mockPlayer.play).toHaveBeenCalledTimes(1);
+    giveUp();
+  });
+
+  it("leaves a queue started since the restore as it is", async () => {
+    mockStorage.getItem.mockResolvedValue(savedRecord());
+    let answer = (_response: { status: number }) => {};
+    mockFetch.mockImplementation((url: string) =>
+      url.includes("/72")
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : Promise.resolve({ status: 206 }),
+    );
+    mockQueue.createPlaylist
+      .mockResolvedValueOnce("playlist-1")
+      .mockResolvedValueOnce("playlist-2");
+    const player = await freshFacade();
+    await player.restoreSavedQueue();
+    await player.playAlbumFromTrack(
+      [...albumTracks, track("74", "How to Disappear Completely")],
+      albumTracks[0],
+      album,
+    );
+
+    answer({ status: 404 });
+    await flush();
+
+    expect(mockQueue.removeTracksFromPlaylist).not.toHaveBeenCalled();
+    expect(idsAskedAbout()).not.toContain("74");
+  });
+
+  it("asks about a long queue's current song and next five, and about the rest as they come up", async () => {
+    mockStorage.getItem.mockResolvedValue(longRecord(1_500));
+    mockPhone.saved.set("112", "/files/112.flac");
+    const player = await freshFacade();
+
+    try {
+      await player.restoreSavedQueue();
+      await flush();
+      expect(idsAskedAbout()).toEqual(["110", "111", "113", "114", "115"]);
+
+      mockFetch.mockClear();
+      engineCallbacks().trackChange(engineTrack("111"));
+      await flush();
+      expect(idsAskedAbout()).toEqual(["116"]);
+    } finally {
+      mockPhone.saved.clear();
+    }
+  });
+
+  it("asks about the songs a shuffle, a jump and repeat all bring up", async () => {
+    mockStorage.getItem.mockResolvedValue(longRecord(30));
+    mockPlayer.getState.mockResolvedValueOnce({
+      currentTrack: engineTrack("110"),
+    } as never);
+    // Moves the first upcoming song to the end and each other one up a place.
+    const random = jest.spyOn(Math, "random").mockReturnValue(0);
+    const player = await freshFacade();
+
+    try {
+      await player.restoreSavedQueue();
+      await flush();
+
+      mockFetch.mockClear();
+      await player.setShuffle(true);
+      expect(idsAskedAbout()).toEqual(["116"]);
+
+      mockFetch.mockClear();
+      await player.playQueueItem("128");
+      expect(idsAskedAbout()).toEqual(["128", "129"]);
+
+      mockFetch.mockClear();
+      await player.setRepeatMode("all");
+      expect(idsAskedAbout()).toEqual(["100", "101", "102"]);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it("drops a run of gone songs longer than it asks about at once", async () => {
+    mockStorage.getItem.mockResolvedValue(longRecord(40));
+    mockFetch.mockImplementation((url: string) => {
+      const id = Number(STREAMED_ID.exec(url)?.[1]);
+      return Promise.resolve({ status: id >= 110 && id <= 122 ? 404 : 206 });
+    });
+    const player = await freshFacade();
+
+    await player.restoreSavedQueue();
+    for (let batch = 0; batch < 4; batch++) await flush();
+
+    // The 13 that are gone, then the next six.
+    expect(idsAskedAbout()).toEqual(songIds(110, 128));
+    expect(player.playerHere().items.map(({ id }) => id)).toEqual([
+      ...songIds(100, 109),
+      ...songIds(123, 139),
+    ]);
+    expect(lastSavedQueue()).toMatchObject({ currentId: "123" });
+    expect(mockPlayer.play).not.toHaveBeenCalled();
+  });
+
+  it("goes on asking once a clip has played in the queue's place", async () => {
+    mockStorage.getItem.mockResolvedValue(longRecord(20));
+    const player = await freshFacade();
+    await player.restoreSavedQueue();
+    await player.playInPlaceOfQueue({
+      id: "review-1",
+      title: "Optimistic",
+      artist: "Radiohead",
+      album: "Kid A",
+      duration: 30,
+      url: "https://test.example/clip.mp3",
+      artwork: null,
+    });
+    await player.returnToQueue();
+
+    mockFetch.mockClear();
+    engineCallbacks().trackChange(engineTrack("111"));
+
+    expect(idsAskedAbout()).toEqual(["116"]);
+  });
+
+  it("stops asking about the queue once the server doesn't answer", async () => {
+    mockStorage.getItem.mockResolvedValue(longRecord(20));
+    mockFetch.mockRejectedValue(new Error("timed out"));
+    const player = await freshFacade();
+
+    await player.restoreSavedQueue();
+    await flush();
+    engineCallbacks().trackChange(engineTrack("111"));
+    await flush();
+
+    expect(idsAskedAbout()).toEqual(songIds(110, 115));
+    expect(player.playerHere().items).toHaveLength(20);
   });
 
   it("ignores a position and a length that are not finite", async () => {
@@ -1108,7 +1417,7 @@ describe("putting the queue away for another account", () => {
     expect(mockStorage.removeItem).not.toHaveBeenCalledWith(QUEUE_KEY);
   });
 
-  it("doesn't wait on a restore from a server out of reach, nor lose its queue", async () => {
+  it("doesn't wait on a server out of reach after a restore, nor lose its queue", async () => {
     mockStorage.getItem.mockResolvedValue(savedRecord());
     const asked = new Promise<void>((resolve) => {
       mockFetch.mockImplementation((_url: string, init: RequestInit) => {
@@ -1121,13 +1430,13 @@ describe("putting the queue away for another account", () => {
       });
     });
     const player = await freshFacade();
-    const restoring = player.restoreSavedQueue();
+    await player.restoreSavedQueue();
     await asked;
 
     await player.putAwayQueue();
+    await flush();
 
-    await expect(restoring).resolves.toBe(false);
-    expect(mockQueue.createPlaylist).not.toHaveBeenCalled();
+    expect(player.hasQueue()).toBe(false);
     expect(mockStorage.removeItem).not.toHaveBeenCalledWith(QUEUE_KEY);
   });
 });

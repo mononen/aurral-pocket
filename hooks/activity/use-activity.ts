@@ -15,6 +15,7 @@ import { useRefreshOnFocus } from "@/hooks/use-refresh-on-focus";
 import { applyReviewDecisions } from "@/lib/activity-review";
 import { activityPageFilter, type ActivityView } from "@/lib/activity-views";
 import { getActivityPage } from "@/lib/api/activity";
+import { canAccessCollections } from "@/lib/permissions";
 import { activityKeys } from "@/lib/query-keys";
 import type {
   ActivityItem,
@@ -54,7 +55,7 @@ function flattenActivityPages(data: InfiniteData<ActivityPage>) {
 function useActivityPushes(queryKey: QueryKey) {
   const isFocused = useIsFocused();
   const queryClient = useQueryClient();
-  const canListen = useHasPermission()("accessPlaylists");
+  const canListen = canAccessCollections(useHasPermission());
   const { isConnected } = usePlaylistStatusPushes(
     isFocused && canListen,
     () => {
@@ -119,10 +120,6 @@ export function useActivityPages(
     refetchIntervalInBackground: false,
     // The socket closes in the background, so a resume from there refetches.
     refetchOnWindowFocus: live.isConnected ? false : "always",
-    // Only a view's first load has nothing else to show. A filter that fails
-    // to load leaves the screen up, with a retry, and keeps polling.
-    throwOnError: (_error, q) =>
-      q.state.data === undefined && !filter.status && !filter.cause,
   });
 
   const { refetch, hasNextPage, isFetchingNextPage, fetchNextPage } = query;
@@ -160,7 +157,8 @@ export function useActivityPages(
     items,
     page: query.data?.first,
     isPending: query.isPending,
-    isError: query.isError,
+    /** Why there's nothing to show. A failed refresh keeps what's there. */
+    loadError: query.isLoadingError ? query.error : null,
     isPlaceholderData: query.isPlaceholderData,
     isFetchingNextPage,
     refetch,

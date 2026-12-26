@@ -28,13 +28,11 @@ import {
 } from "@/hooks/library/use-library-favorites";
 import type { TrackFavorite } from "@/lib/api/library";
 import { useQueueActions } from "@/hooks/library/use-queue-actions";
-import { useSongAlbumHref } from "@/hooks/library/use-song-album-href";
-import { useSongArtistLink } from "@/hooks/library/use-song-artist-link";
+import { useSongPages } from "@/hooks/library/use-song-pages";
 import { useSongSave } from "@/hooks/offline/use-song-save";
 import { useLibraryTrackDetails } from "@/hooks/player/use-library-track-details";
 import { useStartRadio } from "@/hooks/player/use-start-radio";
 import { usePluginActions } from "@/hooks/plugins/use-plugin-actions";
-import { useOpenArtist } from "@/hooks/use-open-artist";
 import { useIsOffline } from "@/lib/offline/network";
 import { hasRadioSeed, radioSeedFor } from "@/lib/player/radio";
 import {
@@ -46,12 +44,12 @@ import { songPageLinks, type SongPageLinks } from "@/lib/song-links";
 import { Fonts } from "@/constants/theme";
 import {
   libraryIdsOf,
-  toPlayerTrack,
+  libraryTrackItem,
   type PlayerAlbumContext,
   type PlayerTrack,
 } from "@/lib/player/track-item";
 import {
-  TRACK_MENU_ICONS,
+  trackMenuIcon,
   type TrackMenuAction,
   type TrackMenuActionId,
 } from "@/components/player/track-menu-types";
@@ -68,8 +66,6 @@ export type TrackSheetExtras = {
 type ItemOptions = {
   /** Shown when there's no playable item to take it from. */
   title?: string;
-  /** False when the stream isn't the track's own file, as for a clip. */
-  canSaveOffline?: boolean;
   extras?: TrackSheetExtras;
   /** A song the Library doesn't have, offered as Add to Library. */
   libraryRequest?: LibraryRequest;
@@ -101,8 +97,6 @@ type TrackActionsTarget = (
   | ({ item: PlayerTrack | null; album: PlayerAlbumContext } & ItemOptions)
 ) &
   TrackSheetPage;
-
-const NO_LINKS: SongPageLinks = { album: null, artist: null };
 
 export function useTrackActions({
   showAlbum = true,
@@ -210,7 +204,6 @@ function TrackActionsContent({
   const { album } = target;
   const colors = useColors();
   const router = useRouter();
-  const openArtist = useOpenArtist();
   const offline = useIsOffline();
   const { sheet, closeThen } = useTargetSheet(target, onClose);
   const queue = useQueueActions();
@@ -241,7 +234,7 @@ function TrackActionsContent({
           }
         : null,
     ) === true;
-  const playerTrack = item ?? (track ? toPlayerTrack(track, album) : null);
+  const playerTrack = item ?? (track ? libraryTrackItem(track, album) : null);
   // An album's track with no file has no stream path, but is still in the
   // Library.
   const libraryTrackId =
@@ -251,9 +244,8 @@ function TrackActionsContent({
     libraryTrackId ? { trackIds: [libraryTrackId] } : null,
   );
   const deletableId = useDeletableTrackId(track, item, deleteTrack.canDelete);
-  const queueTarget = item ? { item, album } : track ? { track, album } : null;
-  const saveAction =
-    options.canSaveOffline === false ? null : songSave.actionFor(playerTrack);
+  const queueTarget = playerTrack ? { item: playerTrack, album } : null;
+  const saveAction = songSave.actionFor(playerTrack);
   const title = item?.title ?? options.title ?? track?.trackName ?? "";
   const quality = item
     ? item.audioFormat
@@ -261,7 +253,7 @@ function TrackActionsContent({
       ? track.quality
       : null;
   const radioSeed = playerTrack ? radioSeedFor([playerTrack]) : null;
-  // A preview is only a cut of the song, so its station doesn't start with it.
+  // As on the web, a station doesn't start with a preview.
   const startTrackRadio =
     playerTrack && radioSeed && hasRadioSeed(radioSeed)
       ? () =>
@@ -287,15 +279,12 @@ function TrackActionsContent({
     : track
       ? libraryPlaylistTrack(track, album)
       : null;
-  // The pages need the server.
-  const links = offline
-    ? NO_LINKS
-    : (options.links ?? songPageLinks(item, album));
-  const albumLink = target.showAlbum === false ? null : links.album;
-  const artistLink = useSongArtistLink(
-    target.showArtist === false ? NO_LINKS : links,
-  );
-  const albumHref = useSongAlbumHref(albumLink);
+  const pages = useSongPages(options.links ?? songPageLinks(item, album), {
+    album: target.showAlbum,
+    artist: target.showArtist,
+  });
+  const albumHref = pages.album?.href;
+  const artistHref = pages.artist?.href;
   // The link comes from the server.
   const shareTarget = offline
     ? null
@@ -393,13 +382,13 @@ function TrackActionsContent({
       ) : null}
       {saveAction && playerTrack ? (
         <SheetAction
-          icon={TRACK_MENU_ICONS[saveAction.id]}
+          icon={trackMenuIcon(saveAction)}
           label={saveAction.title}
           disabled={saveAction.disabled}
           onPress={closeThen(() => songSave.run(saveAction.id, playerTrack))}
         />
       ) : null}
-      {albumLink ? (
+      {pages.album ? (
         <SheetAction
           icon="album"
           label="Go to Album"
@@ -408,11 +397,11 @@ function TrackActionsContent({
           onPress={closeThen(() => albumHref && router.push(albumHref))}
         />
       ) : null}
-      {artistLink ? (
+      {artistHref ? (
         <SheetAction
           icon="artist"
           label="Go to Artist"
-          onPress={closeThen(() => openArtist(artistLink))}
+          onPress={closeThen(() => router.push(artistHref))}
         />
       ) : null}
       {shareTarget ? (
@@ -426,7 +415,7 @@ function TrackActionsContent({
       {options.extras?.actions.map((action) => (
         <SheetAction
           key={action.id}
-          icon={TRACK_MENU_ICONS[action.id]}
+          icon={trackMenuIcon(action)}
           label={action.title}
           destructive={action.destructive}
           disabled={action.disabled}

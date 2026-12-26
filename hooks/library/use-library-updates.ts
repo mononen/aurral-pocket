@@ -1,7 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useLiveChannel } from "@/hooks/live/use-live-channel";
-import { rereadOwnershipAfterScan } from "@/hooks/library/use-add-track-to-library";
-import { invalidateLibraryIndex } from "@/hooks/library/library-lists";
+import {
+  invalidateLibraryIndex,
+  rereadOwnershipAfterScan,
+} from "@/hooks/library/library-lists";
 import { discoverKeys } from "@/lib/query-keys";
 
 /**
@@ -17,9 +19,6 @@ export function useLibraryUpdates() {
     (message) => {
       if (message.type === "library_scan_completed") {
         void invalidateLibraryIndex(queryClient);
-        void queryClient.invalidateQueries({
-          queryKey: discoverKeys.recentlyAdded(),
-        });
         rereadOwnershipAfterScan(queryClient);
       } else {
         void queryClient.invalidateQueries({

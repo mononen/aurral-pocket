@@ -2,24 +2,29 @@ import { libraryIdsOf, type PlayerTrack } from "@/lib/player/track-item";
 import type { LyricLine, LyricsLookup } from "@/lib/types/lyrics";
 
 /**
- * What GET /lyrics is asked for a track. Null for a preview: it is a cut of
- * the song, so synced lines would land at the wrong times. The lyrics route
- * finds the file from the same Library pair as the stream route, so the
- * stream path is the source.
+ * What GET /lyrics is asked for a track. Null for a clip: it is a cut of the
+ * song, so synced lines would land at the wrong times. Without the Library
+ * pair, Aurral never opens the file and asks only LRCLIB.
  */
 export function lyricsLookupFor(
   track: Pick<
     PlayerTrack,
-    "streamPath" | "isPreview" | "artist" | "title" | "album"
+    | "streamPath"
+    | "isPreview"
+    | "isClip"
+    | "artist"
+    | "title"
+    | "album"
+    | "librarySong"
   >,
 ): LyricsLookup | null {
-  if (!track.streamPath || track.isPreview) return null;
+  if (track.isPreview ? track.isClip : !track.streamPath) return null;
   if (!track.artist || !track.title) return null;
   return {
     artist: track.artist,
     title: track.title,
     ...(track.album && { album: track.album }),
-    ...libraryIdsOf(track.streamPath),
+    ...(libraryIdsOf(track.streamPath) ?? track.librarySong),
   };
 }
 

@@ -1,14 +1,16 @@
 import { MiniPlayerHost } from "@/components/player/MiniPlayerHost";
 import { TabStack } from "@/components/navigation/TabStack";
 import {
+  albumsScreen,
   artistScreens,
   discoverScreens,
+  favoritesScreens,
   flowScreens,
   playlistScreens,
 } from "@/components/navigation/tab-screens";
 import { SEARCH_PLACEHOLDERS, layoutSearchBar } from "@/constants/navigation";
 import { Stack } from "expo-router";
-import { useColors } from "@/hooks/use-colors";
+import { useHeaderColors } from "@/hooks/use-colors";
 
 // A link that opens one of this tab's pages keeps the tab's home beneath it.
 export const unstable_settings = {
@@ -16,7 +18,7 @@ export const unstable_settings = {
 };
 
 export default function LibraryLayout() {
-  const colors = useColors();
+  const colors = useHeaderColors();
 
   return (
     <MiniPlayerHost>
@@ -40,15 +42,7 @@ export default function LibraryLayout() {
             ...layoutSearchBar(SEARCH_PLACEHOLDERS.artists, colors),
           }}
         />
-        <Stack.Screen
-          name="albums"
-          options={{
-            title: "Albums",
-            headerLargeTitleEnabled: true,
-            headerBackButtonDisplayMode: "minimal",
-            ...layoutSearchBar(SEARCH_PLACEHOLDERS.albums, colors),
-          }}
-        />
+        {albumsScreen(colors)}
         <Stack.Screen
           name="songs"
           options={{
@@ -85,6 +79,7 @@ export default function LibraryLayout() {
             ...layoutSearchBar(SEARCH_PLACEHOLDERS.favorites, colors),
           }}
         />
+        {favoritesScreens(colors)}
         <Stack.Screen
           name="playlists"
           options={{
@@ -127,14 +122,6 @@ export default function LibraryLayout() {
           name="flows"
           options={{
             title: "Flows",
-            headerLargeTitleEnabled: true,
-            headerBackButtonDisplayMode: "minimal",
-          }}
-        />
-        <Stack.Screen
-          name="activity"
-          options={{
-            title: "Activity",
             headerLargeTitleEnabled: true,
             headerBackButtonDisplayMode: "minimal",
           }}

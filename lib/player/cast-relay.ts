@@ -1,6 +1,12 @@
 import { customHeadersFor, getServerUrl } from "@/lib/api/client";
-import { castCanReachServer } from "@/lib/player/cast";
+import { castCanReachServer, onAurralConnect } from "@/lib/player/cast";
 import {
+  atLocalBase,
+  findCastLocalBase,
+  type CastLocalBase,
+} from "@/lib/player/cast-local";
+import {
+  type CastQuality,
   getPlaybackSettings,
   setPlaybackSettings,
 } from "@/lib/player/playback-settings";
@@ -17,10 +23,13 @@ import {
 } from "@/modules/tailscale";
 
 /*
- * The Cast relay, on Android: the phone passes songs and covers on to a Cast
+ * Where a Cast device fetches songs from. Usually the server itself, at its
+ * address at home when it has one that answers (see cast-local.ts). On
+ * Android the phone can also relay: it passes songs and covers on to a Cast
  * device that can't reach the server, or one the listener chose. It serves
  * only the URLs registered here, each under a random key, so the server's
- * token stays on the phone.
+ * token stays on the phone. Songs bigger than MP3 320 go as MP3 320 when the
+ * listener's Cast Quality asks, by default only through aurral.dev.
  */
 
 export { canRelayToCast };
@@ -64,6 +73,11 @@ let sessionDevice: ConnectedCastDevice | null = null;
 let usesRelay: Promise<boolean> | false = false;
 /** The server the running relay passes on, null while it's closed. */
 let relayOrigin: string | null = null;
+/**
+ * Null with no session, else resolves the server's address at home the
+ * session's songs use, or null for the server's own.
+ */
+let localBase: Promise<CastLocalBase | null> | null = null;
 
 // The relay's native calls run one at a time, so a stop never lands before
 // the start it follows.
@@ -85,6 +99,7 @@ export function openCastRoute(): void {
   casting = true;
   sessionDevice = null;
   usesRelay = canRelayToCast ? chooseRoute(sessionCount) : false;
+  localBase = findCastLocalBase();
 }
 
 export function closeCastRoute(): void {
@@ -93,6 +108,7 @@ export function closeCastRoute(): void {
   sessionDevice = null;
   usesRelay = false;
   relayOrigin = null;
+  localBase = null;
   if (canRelayToCast) void serially(stopCastRelay).catch(() => {});
 }
 
@@ -148,37 +164,66 @@ export type CastEntry = {
   id: string;
   /** Its Cast URL, with the type after a `#`. */
   url: string;
+  /** As MP3 320, when the original is bigger. */
+  smaller?: string;
   artwork: string | null;
 };
 
 type CastUrls = Record<string, string>;
 
 /**
- * Through the relay when the session uses it, which answers later. Null when
- * there's nothing to send: the session ended, or the relay the server needs
- * didn't open, which the engine asks for again.
+ * Through the relay when the session uses it, else from the server's address
+ * at home or its own, all of which can answer later. Null when there's
+ * nothing to send: the session ended, or the relay the server needs didn't
+ * open, which the engine asks for again.
  */
 export function routeCastUrls(
   entries: CastEntry[],
 ): CastUrls | Promise<CastUrls | null> {
-  const direct = Object.fromEntries(entries.map(({ id, url }) => [id, url]));
-  if (usesRelay === false) return direct;
+  const quality = getPlaybackSettings().castQuality;
+  // The phone's own address, which the relay also fetches from.
+  const fromServer = sized(entries, smallerFrom(getServerUrl(), quality));
+  const direct = Object.fromEntries(fromServer.map(({ id, url }) => [id, url]));
+  const relayChoice = usesRelay;
+  const localChoice = localBase;
+  if (relayChoice === false && localChoice === null) return direct;
   const session = sessionCount;
   const fallback = () =>
     session === sessionCount && !castNeedsRelay() ? direct : null;
   return (async () => {
-    let relaying = await usesRelay;
+    let relaying = relayChoice !== false && (await relayChoice);
     // Once more for a server that needs it, each time the engine asks.
-    const retry = !relaying && castNeedsRelay();
+    const retry = relayChoice !== false && !relaying && castNeedsRelay();
     const moved = relaying && originOf(getServerUrl()) !== relayOrigin;
     if (session === sessionCount && (retry || moved)) {
       usesRelay = chooseRoute(session);
       relaying = await usesRelay;
     }
-    if (!relaying) return fallback();
-    const urls = await throughRelay(entries);
-    return session === sessionCount ? urls : null;
+    if (relaying) {
+      const urls = await throughRelay(fromServer);
+      return session === sessionCount ? urls : null;
+    }
+    const local = await localChoice;
+    if (!local || session !== sessionCount) return fallback();
+    return Object.fromEntries(
+      sized(entries, smallerFrom(local.local, quality)).map(({ id, url }) => [
+        id,
+        atLocalBase(url, local),
+      ]),
+    );
   })().catch(fallback);
+}
+
+/** Whether a device fetching from `base` gets songs as MP3 320. */
+function smallerFrom(base: string, quality: CastQuality): boolean {
+  if (quality === "automatic") return onAurralConnect(base);
+  return quality === "mp3";
+}
+
+function sized(entries: CastEntry[], smaller: boolean): CastEntry[] {
+  return smaller
+    ? entries.map((entry) => ({ ...entry, url: entry.smaller ?? entry.url }))
+    : entries;
 }
 
 async function throughRelay(entries: CastEntry[]): Promise<CastUrls> {

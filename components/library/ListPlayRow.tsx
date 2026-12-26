@@ -1,33 +1,34 @@
-import { StyleSheet, View } from "react-native";
-import { PLAY_ROW_HEIGHT, PlayRow } from "@/components/ui/PlayRow";
+import type { ComponentProps } from "react";
+import { StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
+import { PlayShufflePills } from "@/components/ui/PlayRow";
+import { SEARCH_BAR_BOTTOM_GAP } from "@/constants/navigation";
 
-/** Nothing fills the third slot, so a spacer keeps Play centered. */
+/** A list page's Play and Shuffle, inset to the list's edges. */
 export function ListPlayRow({
-  title,
-  disabled,
-  onPlay,
-  onShuffle,
-}: {
-  title: string;
-  disabled?: boolean;
-  onPlay: () => void;
-  onShuffle: () => void;
+  underSearchBar = false,
+  style,
+  ...play
+}: ComponentProps<typeof PlayShufflePills> & {
+  /** First under the header's search bar, which leaves its own space. */
+  underSearchBar?: boolean;
+  /** Overrides the row's padding, for a list whose next row brings its own. */
+  style?: StyleProp<ViewStyle>;
 }) {
   return (
-    <PlayRow
-      title={title}
-      disabled={disabled}
-      onPlay={onPlay}
-      onShuffle={onShuffle}
-    >
-      <View style={styles.spacer} />
-    </PlayRow>
+    <View style={[styles.row, underSearchBar && styles.underSearchBar, style]}>
+      <PlayShufflePills {...play} />
+    </View>
   );
 }
 
+const ROW_PADDING = 16;
+
 const styles = StyleSheet.create({
-  spacer: {
-    width: PLAY_ROW_HEIGHT,
-    height: PLAY_ROW_HEIGHT,
+  row: {
+    paddingHorizontal: 16,
+    paddingVertical: ROW_PADDING,
+  },
+  underSearchBar: {
+    paddingTop: ROW_PADDING - SEARCH_BAR_BOTTOM_GAP,
   },
 });

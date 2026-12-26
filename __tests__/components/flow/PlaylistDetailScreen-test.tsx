@@ -14,7 +14,12 @@ jest.mock("@/lib/offline/network", () => ({
 let mockUser: {
   id?: number;
   role: string;
-  permissions: { accessPlaylists: boolean; addAlbum?: boolean };
+  permissions: {
+    accessPlaylists: boolean;
+    addAlbum?: boolean;
+    deleteAlbum?: boolean;
+    deleteTrack?: boolean;
+  };
 };
 jest.mock("@/contexts/auth-context", () => ({
   useAuth: () => ({
@@ -70,24 +75,13 @@ jest.mock("@/lib/api/library", () => ({
 
 let mockCurrentTrackId: string | null = null;
 jest.mock("@/lib/player/player", () => ({
-  pause: jest.fn(),
-  pauseClip: jest.fn(),
-  playItem: jest.fn(),
   playQueueFrom: jest.fn(() => Promise.resolve(true)),
   playItemsNext: jest.fn(() => Promise.resolve(1)),
   addItemsToQueue: jest.fn(() => Promise.resolve(1)),
-  resume: jest.fn(),
   setQueuedAlbumCovers: jest.fn(() => Promise.resolve()),
   useCurrentTrack: () =>
     mockCurrentTrackId ? { id: mockCurrentTrackId } : null,
   usePlaybackState: () => "playing",
-  usePlayerStatus: () => ({}),
-}));
-
-// Its own suite covers the clip's deadline, failures and the queue's return.
-jest.mock("@/lib/player/preview-watch", () => ({
-  playPreview: jest.fn(() => Promise.resolve()),
-  stopPreview: jest.fn(),
 }));
 
 jest.mock("@/components/library/PlayingBars", () => ({
@@ -277,13 +271,11 @@ import {
   requestTrackDownload,
 } from "@/lib/api/library";
 import {
-  playItem,
   playItemsNext,
   playQueueFrom,
   setQueuedAlbumCovers,
 } from "@/lib/player/player";
 import { getEditorialLinks } from "@/lib/api/search";
-import { playPreview, stopPreview } from "@/lib/player/preview-watch";
 import type {
   FlowJob,
   FlowStatusSnapshot,
@@ -293,8 +285,18 @@ import {
   forgetSavedLibrary,
   setSavedLibraryUser,
 } from "@/lib/offline/saved-library";
-import { downloads, resetFileSystem } from "@/test-support/expo-file-system";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import {
+  downloads,
+  fakeFileText,
+  resetFileSystem,
+} from "@/test-support/expo-file-system";
+
+/** The saves record as the last write left it. */
+function savedRecord() {
+  return JSON.parse(
+    fakeFileText("file:///documents/saved-offline.json") ?? "{}",
+  );
+}
 
 const mockPlayQueueFrom = playQueueFrom as jest.Mock;
 const mockGetAlbumCover = getAlbumCover as jest.Mock;
@@ -462,7 +464,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   setBaseUrl("http://server");
   setAuthToken("token");
-  mockUser = { role: "user", permissions: { accessPlaylists: true } };
+  mockUser = {
+    role: "user",
+    permissions: { accessPlaylists: true, addAlbum: true },
+  };
   mockCurrentTrackId = null;
   mockOffline = false;
   jest.spyOn(Alert, "alert").mockImplementation(() => {});
@@ -508,16 +513,12 @@ describe("PlaylistDetailScreen", () => {
     expect(screen.getByText("Downloading")).toBeTruthy();
   });
 
-  it("lists a failed track with its badge, and doesn't queue it", async () => {
+  it("lists a track with no file under its badge and as a preview", async () => {
     serve({ jobs: [job("a"), job("b", { status: "failed" })] });
     await open();
 
     expect(screen.getByText("Failed")).toBeTruthy();
-    await fireEvent.press(screen.getByText("Play"));
-
-    expect(
-      mockPlayQueueFrom.mock.calls[0][0].map((item: { id: string }) => item.id),
-    ).toEqual(["a"]);
+    expect(screen.getAllByText("Preview")).toHaveLength(1);
   });
 
   it("hearts only the tracks starred as this playlist's songs", async () => {
@@ -681,12 +682,12 @@ describe("PlaylistDetailScreen", () => {
     const queuedIds = () =>
       mockPlayQueueFrom.mock.calls[0][0].map((item: { id: string }) => item.id);
 
-    it("plays the ready tracks in order from the first, with shuffle off", async () => {
+    it("plays every track in order from the first, with shuffle off", async () => {
       await open();
 
       await fireEvent.press(screen.getByText("Play"));
 
-      expect(queuedIds()).toEqual(["a", "c"]);
+      expect(queuedIds()).toEqual(["a", "b", "c"]);
       expect(mockPlayQueueFrom.mock.calls[0][1]).toBe("a");
       expect(mockPlayQueueFrom.mock.calls[0][3]).toEqual({ shuffle: false });
       // The context is what keeps the queue playing once the page closes.
@@ -700,17 +701,38 @@ describe("PlaylistDetailScreen", () => {
 
       await fireEvent.press(screen.getByText("Track c"));
 
-      expect(queuedIds()).toEqual(["a", "c"]);
+      expect(queuedIds()).toEqual(["a", "b", "c"]);
       expect(mockPlayQueueFrom.mock.calls[0][1]).toBe("c");
       expect(mockPlayQueueFrom.mock.calls[0][3].shuffle).toBeUndefined();
     });
 
-    it("does nothing for a track still downloading", async () => {
+    it.each(["saved", "pending", "downloading", "failed"] as const)(
+      "plays a preview of a tapped %s track",
+      async (status) => {
+        serve({ jobs: [job("a"), job("s", { status })] });
+        await open();
+
+        await fireEvent.press(screen.getByText("Track s"));
+
+        const [queue, startId] = mockPlayQueueFrom.mock.calls[0];
+        expect(startId).toBe("s");
+        expect(queue[1]).toMatchObject({
+          id: "s",
+          artist: "Artist s",
+          isPreview: true,
+        });
+      },
+    );
+
+    it("does nothing for a blocked track, and leaves it out of the queue", async () => {
+      serve({ jobs: [job("a"), job("b", { status: "blocked" })] });
       await open();
 
       await fireEvent.press(screen.getByText("Track b"));
-
       expect(mockPlayQueueFrom).not.toHaveBeenCalled();
+
+      await fireEvent.press(screen.getByText("Play"));
+      expect(queuedIds()).toEqual(["a"]);
     });
 
     it("turns shuffle on for the new queue", async () => {
@@ -722,8 +744,8 @@ describe("PlaylistDetailScreen", () => {
       expect(mockPlayQueueFrom.mock.calls[0][3]).toEqual({ shuffle: true });
     });
 
-    it("can't play a playlist with nothing downloaded", async () => {
-      serve({ jobs: [job("a", { status: "pending" })], stats: { done: 0 } });
+    it("can't play a playlist with only blocked tracks", async () => {
+      serve({ jobs: [job("a", { status: "blocked" })], stats: { done: 0 } });
       await open();
 
       await fireEvent.press(screen.getByText("Play"));
@@ -802,7 +824,7 @@ describe("PlaylistDetailScreen", () => {
         mockPlayQueueFrom.mock.calls[0][0].map(
           (item: { id: string }) => item.id,
         ),
-      ).toEqual(["a", "c"]);
+      ).toEqual(["a", "b", "c"]);
       expect(mockPlayQueueFrom.mock.calls[0][1]).toBe("c");
     });
 
@@ -934,7 +956,62 @@ describe("PlaylistDetailScreen", () => {
 
       expect(mockBack).toHaveBeenCalledTimes(1);
       await waitFor(() => expect(deleteSharedPlaylist).toHaveBeenCalled());
-      expect((deleteSharedPlaylist as jest.Mock).mock.calls[0][0]).toBe("pl-1");
+      expect(deleteSharedPlaylist).toHaveBeenCalledWith("pl-1", {
+        deleteTracks: false,
+      });
+    });
+
+    describe("with a delete permission", () => {
+      const pressDelete = async () => {
+        await fireEvent.press(screen.getByText("Delete Playlist"));
+        const buttons: { text: string }[] = (
+          Alert.alert as jest.Mock
+        ).mock.calls.at(-1)[2];
+        return buttons.map(({ text }) => text);
+      };
+
+      it.each([
+        ["deleteTrack", "Delete Playlist and Songs", true],
+        ["deleteAlbum", "Delete Playlist and Songs", true],
+        ["deleteTrack", "Delete Playlist", false],
+      ])(
+        "offers the songs too with %s, and answers %s",
+        async (permission, answer, deleteTracks) => {
+          mockUser.permissions = { accessPlaylists: true, [permission]: true };
+          await open();
+
+          await pressDelete();
+          await confirmAlert(answer);
+
+          expect(mockBack).toHaveBeenCalledTimes(1);
+          await waitFor(() =>
+            expect(deleteSharedPlaylist).toHaveBeenCalledWith("pl-1", {
+              deleteTracks,
+            }),
+          );
+        },
+      );
+
+      it("offers no songs for a smart playlist, whose songs Aurral keeps", async () => {
+        mockUser.permissions = { accessPlaylists: true, deleteTrack: true };
+        serve({ playlist: { importSource: { provider: "smart" } } });
+        await open();
+
+        expect(await pressDelete()).toEqual(["Cancel", "Delete"]);
+      });
+
+      it("offers no songs for an empty playlist", async () => {
+        mockUser.permissions = { accessPlaylists: true, deleteTrack: true };
+        serve({
+          playlist: { trackCount: 0 },
+          jobs: [],
+          stats: { done: 0, total: 0 },
+        });
+        await renderPage();
+        await screen.findByText("No tracks yet");
+
+        expect(await pressDelete()).toEqual(["Cancel", "Delete"]);
+      });
     });
 
     describe("for the owner", () => {
@@ -1164,13 +1241,26 @@ describe("a track's sheet", () => {
     );
   });
 
-  it("offers only the playlist's own actions for a track that can't play yet", async () => {
+  it("queues a preview of a track still downloading", async () => {
+    await open();
+
+    await openTrackSheet("Track b");
+
+    expect(screen.getByText("Stop Download")).toBeTruthy();
+    await fireEvent.press(screen.getByText("Play Next"));
+    expect(playItemsNext).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: "b", isPreview: true })],
+      expect.objectContaining({ albumTitle: "Road Trip" }),
+    );
+  });
+
+  it("offers only the playlist's own actions for a track that can't play", async () => {
+    serve({ jobs: [job("a"), job("b", { status: "blocked" })] });
     await open();
 
     await openTrackSheet("Track b");
 
     expect(screen.queryByText("Play Next")).toBeNull();
-    expect(screen.getByText("Stop Download")).toBeTruthy();
     expect(screen.getByText("Remove Track")).toBeTruthy();
   });
 });
@@ -1295,9 +1385,7 @@ describe("saving a playlist offline", () => {
       await pressTrackMenu("Track a", "Save Offline");
       await act(settle);
 
-      const record = JSON.parse(
-        (await AsyncStorage.getItem("saved_offline")) ?? "{}",
-      );
+      const record = savedRecord();
       expect(record.items).toEqual([
         expect.objectContaining({
           kind: "song",
@@ -1333,9 +1421,7 @@ describe("saving a playlist offline", () => {
         name: "Keep Updated",
       });
     expect(keepUpdated().props.accessibilityState.checked).toBe(true);
-    const keepsUpdated = async () =>
-      JSON.parse((await AsyncStorage.getItem("saved_offline")) ?? "{}").items[0]
-        .keepUpdated;
+    const keepsUpdated = async () => savedRecord().items[0].keepUpdated;
     expect(await keepsUpdated()).toBe(true);
 
     await fireEvent.press(keepUpdated());
@@ -1400,7 +1486,9 @@ describe("PlaylistDetailScreen's Recommended section", () => {
     });
   });
 
-  it("leaves out the playlist's own songs, and marks the ones that play a clip", async () => {
+  it("leaves out the playlist's own songs, and marks the ones that play a preview", async () => {
+    // With no preview of its own in the playlist.
+    serve({ jobs: [job("a")] });
     suggest([
       suggestion("1"),
       // Track a, already in the playlist under another case.
@@ -1563,39 +1651,27 @@ describe("PlaylistDetailScreen's Recommended section", () => {
     expect(screen.getByLabelText("Add Suggested 1 to Road Trip")).toBeTruthy();
   });
 
-  it("plays only the tapped song: a clip in the queue's place, or the Library's song in full", async () => {
-    suggest([suggestion("1"), ownedSuggestion("2")]);
+  it("plays on from the tapped song through the ones shown", async () => {
+    suggest([...numbered("", 11), ownedSuggestion("12")]);
     await openRecommended();
 
-    await fireEvent.press(await screen.findByLabelText("Suggested 1, preview"));
-    expect(playPreview).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: "Suggested 1",
-        url: expect.stringContaining("/api/preview/1"),
-      }),
-    );
-    expect(playItem).not.toHaveBeenCalled();
-    expect(mockPlayQueueFrom).not.toHaveBeenCalled();
+    await fireEvent.press(await screen.findByLabelText("Suggested 3, preview"));
 
-    await fireEvent.press(screen.getByLabelText("Suggested 2"));
     await waitFor(() => expect(mockPlayQueueFrom).toHaveBeenCalledTimes(1));
-    expect(
-      mockPlayQueueFrom.mock.calls[0][0].map((item: { id: string }) => item.id),
-    ).toEqual(["lib-2"]);
+    const [queue, startId, context] = mockPlayQueueFrom.mock.calls[0];
+    expect(queue.map((item: { title: string }) => item.title)).toEqual(
+      numbered("", 10).map(({ trackName }) => trackName),
+    );
+    expect(queue[2]).toMatchObject({
+      id: startId,
+      clipPath: "/api/preview/3",
+      duration: 180,
+      isPreview: true,
+    });
+    expect(context).toMatchObject({ albumTitle: "Road Trip · Recommended" });
   });
 
-  it("ends its clip when the page goes", async () => {
-    suggest([suggestion("1")]);
-    await openRecommended();
-    await screen.findByText("Suggested 1");
-    expect(stopPreview).not.toHaveBeenCalled();
-
-    await cleanup();
-
-    expect(stopPreview).toHaveBeenCalledWith("recommended-pl-1-");
-  });
-
-  it("looks up a clip's album by name when it has no MusicBrainz id", async () => {
+  it("looks up a preview's album by name when it has no MusicBrainz id", async () => {
     suggest([suggestion("1", { albumMbid: null, deezerAlbumId: "99" })]);
     await openRecommended();
     await screen.findByText("Suggested 1");

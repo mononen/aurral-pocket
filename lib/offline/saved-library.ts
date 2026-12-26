@@ -8,7 +8,7 @@ import {
 } from "@/lib/account-scope";
 import { accountsReady } from "@/lib/accounts";
 import { ApiError, customHeadersFor } from "@/lib/api/client";
-import { getFlowStreamPath } from "@/lib/api/flow";
+import { getFlowStreamPath, getPlaylistJobs } from "@/lib/api/flow";
 import { getStreamLoudness } from "@/lib/api/loudness";
 import { getLyrics } from "@/lib/api/lyrics";
 import { createListeners } from "@/lib/listeners";
@@ -30,6 +30,7 @@ import {
   refreshVolumes,
   type StorageVolume,
 } from "@/lib/offline/storage-volumes";
+import { hasSavedMusicBy } from "@/lib/offline/saved-artist";
 import {
   deleteLyricsFile,
   deleteLyricsFiles,
@@ -41,10 +42,17 @@ import {
   writeLyricsFile,
 } from "@/lib/offline/saved-lyrics";
 import {
+  deleteSavedRecord,
+  hasSavedRecord,
+  readSavedRecord,
+  writeSavedRecord,
+} from "@/lib/offline/saved-record-store";
+import {
   mapFiles,
   parseRecord,
   stringifyRecord,
   type FavoritesSaveMode,
+  type FileSource,
   type FileVersion,
   type LyricsMark,
   type SavedAlbum,
@@ -56,11 +64,15 @@ import {
 import {
   albumFiles,
   jobFiles,
+  latestSource,
+  sameSource,
   songFile,
+  unsaved,
   urlFor,
   wantedVersion,
   withFlacCopies,
   withoutResave,
+  withServerSource,
   withSources,
   withVersion,
 } from "@/lib/offline/saved-versions";
@@ -72,6 +84,7 @@ import {
   takeSystemDownloads,
 } from "@/lib/offline/system-downloads";
 import {
+  forgetLoudnessOf,
   knownLoudness,
   levelingChoice,
   onLoudnessMeasured,
@@ -84,12 +97,18 @@ import {
 } from "@/lib/player/playback-settings";
 import {
   saveQualityKey,
+  TRANSCODE_OUTPUT,
   type TranscodeProfile,
   type TranscodeRequest,
 } from "@/lib/player/transcoding";
 import { toSavedTrack, type SavedTrack } from "@/lib/player/saved-queue";
-import { libraryTrackFields, type PlayerTrack } from "@/lib/player/track-item";
-import { AppStorage } from "@/lib/storage";
+import {
+  libraryIdsOf,
+  librarySongField,
+  libraryTrackFields,
+  type PlayerTrack,
+} from "@/lib/player/track-item";
+import type { SongArtistLink } from "@/lib/song-links";
 import { isGatewayRunning } from "@/lib/tailscale";
 import type { FlowJob, SharedPlaylist } from "@/lib/types/flow";
 import type { Album, AlbumTrack, Track } from "@/lib/types/library";
@@ -129,6 +148,10 @@ import type { Lyrics, LyricsLookup } from "@/lib/types/lyrics";
  * original, or a smaller copy Aurral converts. A change of quality leaves the
  * files already on the phone as they are, unless they're saved again; each
  * then plays from its old copy until the new one is whole.
+ *
+ * Aurral keeps a song's id when it replaces the song's file. A read that
+ * lists a saved song with another format or bitrate saves it again, and the
+ * old copy plays, as itself, until the new one is whole.
  *
  * On Android a file can go to an SD card instead, chosen in Settings when it
  * starts. Changing the choice moves nothing. While a card is out, its songs
@@ -233,6 +256,12 @@ let savedTrackIds = new Set<string>();
 /** Where each of those files is, to tell the player which ones changed. */
 let savedPlaces = new Map<string, string>();
 let loaded: Promise<void> | null = null;
+/**
+ * Set when the open server's record is there but couldn't be read. Taken for
+ * none, it would be written over and its files deleted, so its saves stay
+ * hidden and untouched until a later launch reads it.
+ */
+let unreadable = false;
 /** The server whose saves are open. */
 let openServerId = FIRST_ACCOUNT_ID;
 /** Bumped as another server's saves open, so work begun before lands nowhere. */
@@ -268,9 +297,11 @@ const attempts = new Map<string, number>();
 const unseenFavorites = new Set<string>();
 /** Tracks whose lyrics are being asked for or written. */
 const lyricsInFlight = new Set<string>();
-/** Lyrics lookups the server refused this run, by track id. */
+/** Lyrics lookups the server refused this run, by track or playlist id. */
 const lyricsAttempts = new Map<string, number>();
 const pendingLyricsMarks = new Map<string, LyricsMark>();
+/** When each playlist was last read for its songs' Library ids, this run. */
+const libraryIdReads = new Map<string, number>();
 let lyricsPumping = false;
 /** Bumped when saved lyrics are deleted, so a lookup already out is dropped. */
 let lyricsGeneration = 0;
@@ -284,8 +315,10 @@ let lyricsSettingOn: boolean | null = null;
 let followedSaveQuality: TranscodeProfile | null = null;
 /** The player's current track, whose file stays until it moves on. */
 let playingTrackId: string | null = null;
+/** A copy on the phone, and the server's file it came from. */
+type Copy = FileVersion & { source: FileSource };
 /** Copies a new one replaced while the player was on them, by track id. */
-const retired = new Map<string, FileVersion>();
+const retired = new Map<string, Copy>();
 const listeners = createListeners();
 const refusedListeners = createListeners();
 const fileListeners = createListeners<[trackIds: string[]]>();
@@ -407,14 +440,12 @@ function commit(next: Partial<Snapshot>, { persist = true } = {}): void {
 }
 
 function write(): void {
+  if (unreadable) return;
   const { items, files, favorites } = snapshot;
   const serverId = openServerId;
   lastWrite = lastWrite
     .then(() =>
-      AppStorage.setSavedOffline(
-        stringifyRecord({ items, files, favorites }),
-        serverId,
-      ),
+      writeSavedRecord(serverId, stringifyRecord({ items, files, favorites })),
     )
     .catch(() => {});
 }
@@ -426,7 +457,14 @@ function load(): Promise<void> {
     openLyricsFolder(openServerId);
     // A switch back can read a record its last write hasn't reached yet.
     await lastWrite;
-    const raw = await AppStorage.getSavedOffline(openServerId);
+    let raw: string | null;
+    try {
+      raw = await readSavedRecord(openServerId);
+    } catch {
+      // No account is applied, so nothing is saved, played or deleted.
+      unreadable = true;
+      return;
+    }
     const { items, files, favorites } = parseRecord(raw);
     // Reconcile looks in each card that's in.
     commit({ volumes: mountedVolumes() }, { persist: false });
@@ -508,6 +546,7 @@ export async function followActiveServer(): Promise<void> {
   forgetSystemDownloads();
   setPlayingTrack(null);
   libraryGeneration += 1;
+  unreadable = false;
   inFlight.clear();
   attempts.clear();
   unseenFavorites.clear();
@@ -567,7 +606,7 @@ function reconcile(
         if (inFlight.has(id)) continue;
         const onDisk = new File(directory, file.name);
         if (file.bytes !== null) {
-          result[id] = onDisk.exists ? file : { ...file, bytes: null };
+          result[id] = onDisk.exists ? file : unsaved(file);
         } else if (
           onDisk.exists &&
           file.expectedBytes > 0 &&
@@ -626,7 +665,7 @@ function followVolumes(): void {
   const generation = libraryGeneration;
   void load()
     .then(() => {
-      if (generation !== libraryGeneration) return;
+      if (generation !== libraryGeneration || unreadable) return;
       const files = reconcile(
         snapshot.files,
         inserted.map((volume) => volume.id),
@@ -669,7 +708,7 @@ async function sweepCards(volumes: readonly StorageVolume[]): Promise<void> {
         const serverId = serverOfFolder(entry.name);
         if (serverId === null || serverId === openServerId) continue;
         // A record that can't be read isn't a deleted one.
-        const hasRecord = await AppStorage.hasSavedOffline(serverId);
+        const hasRecord = await hasSavedRecord(serverId);
         // The server can have opened while its record was read.
         if (hasRecord === false && serverId !== openServerId) entry.delete();
       }
@@ -723,7 +762,7 @@ export function savedLibraryReady(): Promise<void> {
 export function setSavedLibraryUser(userId: number | null): Promise<void> {
   requestedUserId = userId;
   return load().then(() => {
-    if (requestedUserId !== userId) return;
+    if (requestedUserId !== userId || unreadable) return;
     if (snapshot.userId !== userId) {
       commit({ userId, blocked: null }, { persist: false });
       const held = new Set(itemsOf(snapshot).flatMap(trackIdsOf));
@@ -764,6 +803,27 @@ export function savedFilePath(trackId: string): string | null {
   // The app's folder can move on an update, so the path is built fresh
   // rather than stored.
   return onDisk ? enginePath(onDisk) : null;
+}
+
+/**
+ * For a player that failed on a saved file: one that's gone is saved again,
+ * as at a start, and the track streams meanwhile. True when it was gone.
+ */
+export function forgetLostSave(trackId: string): boolean {
+  const file = snapshot.files[trackId];
+  if (!file || !savedTrackIds.has(trackId) || inFlight.has(trackId)) {
+    return false;
+  }
+  const onDisk = fileAt(file);
+  if (!onDisk) return false;
+  try {
+    if (onDisk.exists) return false;
+  } catch {
+    return false;
+  }
+  commit({ files: { ...snapshot.files, [trackId]: unsaved(file) } });
+  void saveWaitingFiles();
+  return true;
 }
 
 /** Whether the signed-in account has this item saved, in any state. */
@@ -1096,6 +1156,35 @@ function sameIds(a: { id: string }[], b: { id: string }[]): boolean {
 }
 
 /**
+ * Follows Aurral's files as a fresh read lists them. A saved file whose song
+ * now has another file is saved again from it, and one not yet on the phone
+ * starts over with it. Files the record doesn't know are left out.
+ */
+export function followServerFiles(
+  read: Record<string, SavedFile>,
+): Promise<void> {
+  return load().then(() => {
+    let files = snapshot.files;
+    for (const [id, seen] of Object.entries(read)) {
+      const file = files[id];
+      // Another album's copy of the track can have a file of its own.
+      if (!file || file.streamPath !== seen.streamPath) continue;
+      const next = withServerSource(id, file, seen.source);
+      if (next === file) continue;
+      if (files === snapshot.files) files = { ...files };
+      files[id] = next;
+      // A download going, and a measurement heard, are of the file it replaced.
+      cancelSave(id);
+      attempts.delete(id);
+      forgetLoudnessOf(seen.streamPath);
+    }
+    if (files === snapshot.files) return;
+    commit({ files });
+    void saveWaitingFiles();
+  });
+}
+
+/**
  * Files a follow-up save brings, added to the record. One already known
  * stays as it is, even one that failed: Try Again restarts that.
  */
@@ -1313,7 +1402,7 @@ export async function forgetSavesOfServer(serverId: string): Promise<void> {
     } catch {}
   }
   deleteLyricsFolder(serverId);
-  await AppStorage.deleteSavedOffline(serverId);
+  await deleteSavedRecord(serverId);
 }
 
 /**
@@ -1340,9 +1429,11 @@ export function forgetSavedLibrary(): Promise<void> {
         { items: [], files: {}, favorites: {}, blocked: null },
         { persist: false },
       );
+      // With the record gone too, the next account starts with none.
+      unreadable = false;
       const serverId = openServerId;
       lastWrite = lastWrite
-        .then(() => AppStorage.deleteSavedOffline(serverId))
+        .then(() => deleteSavedRecord(serverId))
         .catch(() => {});
       return lastWrite;
     });
@@ -1503,6 +1594,7 @@ async function saveFile(trackId: string, file: SavedFile): Promise<void> {
   }
 
   const startGeneration = libraryGeneration;
+  const from = latestSource(file);
   const download = {
     cancel: () => {},
     cancelled: false,
@@ -1525,13 +1617,29 @@ async function saveFile(trackId: string, file: SavedFile): Promise<void> {
     // with the phone locked. The file goes only if no save still wants it.
     const current = snapshot.files[trackId];
     const replaces = current?.bytes != null && !samePlace(current, version);
-    if (!current || (current.bytes !== null && !(current.resave && replaces))) {
-      if (!current || !samePlace(current, version)) deleteQuietly(destination);
+    // Aurral replaced the file while it came.
+    const outdated = !!current && !sameSource(latestSource(current), from);
+    if (
+      !current ||
+      outdated ||
+      (current.bytes !== null && !(current.resave && replaces))
+    ) {
+      if (
+        !current ||
+        !samePlace(current, version) ||
+        (outdated && current.bytes === null)
+      ) {
+        deleteQuietly(destination);
+      }
       return;
     }
     attempts.delete(trackId);
+    // Aurral measured the file this one replaced.
+    const { newSource, loudness, ...kept } = current;
     replaceFile(trackId, {
-      ...withVersion(current, version),
+      ...withVersion(kept, version),
+      source: newSource ?? current.source,
+      ...(newSource || loudness === undefined ? {} : { loudness }),
       bytes: saved.size || version.expectedBytes,
       failed: false,
     });
@@ -1623,20 +1731,26 @@ async function afterFailure(
     return;
   }
   // A copy that can't be saved again leaves the one on the phone as it is.
+  // One from a file Aurral replaced is tried again at the next read.
   attempts.delete(trackId);
-  if (file.resave) replaceFile(trackId, withoutResave(file));
+  if (file.resave || file.newSource) {
+    const { newSource: _newSource, ...kept } = withoutResave(file);
+    replaceFile(trackId, kept);
+  }
 }
 
 /**
  * The copy a new one replaced. The player's current track keeps it until the
  * player moves on: deleting a file mid-play breaks a seek.
  */
-function retire(trackId: string, old: FileVersion): void {
+function retire(trackId: string, old: Copy): void {
   deleteRetired(trackId);
   if (trackId === playingTrackId) {
     retired.set(trackId, {
       name: old.name,
       expectedBytes: old.expectedBytes,
+      source: old.source,
+      ...(old.flacCopy ? { flacCopy: old.flacCopy } : {}),
       ...(old.transcode ? { transcode: old.transcode } : {}),
       ...(old.volume ? { volume: old.volume } : {}),
     });
@@ -1676,18 +1790,42 @@ export function onSavedFilesChange(
 }
 
 /**
- * The quality a saved copy was converted to, for the file the player is on.
- * Undefined for the original, the FLAC copy, or a path that isn't saved.
+ * The quality a saved copy was converted to. Undefined for the original, the
+ * FLAC copy, or a track that isn't saved.
  */
-export function savedTranscode(
-  trackId: string,
-  path?: string,
-): TranscodeRequest | undefined {
+export function savedTranscode(trackId: string): TranscodeRequest | undefined {
   const file = snapshot.files[trackId];
   if (!file || !savedTrackIds.has(trackId)) return undefined;
-  if (path === undefined || isPathOf(file, path)) return file.transcode;
+  return file.transcode;
+}
+
+/**
+ * The format and bitrate to show for the saved copy at `path`: a
+ * conversion's own, or those of the server's file it came from, which can
+ * differ from the server's file now. Undefined for a path that isn't saved,
+ * or a file the server never named a format for.
+ */
+export function savedCopyQuality(
+  trackId: string,
+  path: string,
+): { audioFormat: string; bitrateKbps: number | null } | undefined {
+  const file = snapshot.files[trackId];
+  if (!file || !savedTrackIds.has(trackId)) return undefined;
   const old = retired.get(trackId);
-  return old && isPathOf(old, path) ? old.transcode : undefined;
+  const copy = isPathOf(file, path)
+    ? file
+    : old && isPathOf(old, path)
+      ? old
+      : undefined;
+  if (copy?.transcode) {
+    return {
+      audioFormat: TRANSCODE_OUTPUT[copy.transcode.format].label,
+      bitrateKbps: copy.transcode.kbps,
+    };
+  }
+  return copy?.source.format
+    ? { audioFormat: copy.source.format, bitrateKbps: copy.source.kbps }
+    : undefined;
 }
 
 function isPathOf(version: FileVersion, path: string): boolean {
@@ -1703,14 +1841,20 @@ export function isSavedFilePath(trackId: string, path: string): boolean {
   return isPathOf(file, path) || (old !== undefined && isPathOf(old, path));
 }
 
-/** Follows a change of Offline Saves: nothing is saved again until asked. */
+/**
+ * Follows a change of Offline Saves: nothing is saved again until asked,
+ * except a file Aurral replaced, which is saved at the new quality.
+ */
 function followSaveQuality(quality: TranscodeProfile): void {
   const was = followedSaveQuality;
   if (was === null || saveQualityKey(was) === saveQualityKey(quality)) return;
   followedSaveQuality = quality;
-  const files = mapFiles(snapshot.files, (file) =>
-    file.resave ? withoutResave(file) : file,
-  );
+  const files = mapFiles(snapshot.files, (file) => {
+    if (file.newSource && file.bytes !== null) {
+      return file.resave ? file : { ...file, resave: true };
+    }
+    return file.resave ? withoutResave(file) : file;
+  });
   if (files !== snapshot.files) commit({ files });
   // A file saving again stops with the rest. One not yet on the phone starts
   // again at the new quality.
@@ -1726,11 +1870,16 @@ function followSaveQuality(quality: TranscodeProfile): void {
   }
 }
 
+/** A file Aurral replaced isn't counted: it's saved again either way. */
 function savedAtOtherQuality(): string[] {
   const ids = new Set(itemsOf(snapshot).flatMap(trackIdsOf));
   return [...ids].filter((id) => {
     const file = snapshot.files[id];
-    return file?.bytes != null && wantedVersion(id, file).name !== file.name;
+    return (
+      file?.bytes != null &&
+      !file.newSource &&
+      wantedVersion(id, file).name !== file.name
+    );
   });
 }
 
@@ -1809,14 +1958,15 @@ function lyricsLookupOf(item: SavedItem, trackId: string): LyricsLookup | null {
   }
   if (item.kind === "playlist") {
     const job = item.jobs.find((entry) => entry.id === trackId);
-    return job
-      ? lyricsLookupFor({
-          streamPath: getFlowStreamPath(job.id),
-          artist: job.artistName,
-          title: job.trackName,
-          album: job.albumName ?? "",
-        })
-      : null;
+    if (!job) return null;
+    const streamPath = getFlowStreamPath(job.id);
+    return lyricsLookupFor({
+      streamPath,
+      artist: job.artistName,
+      title: job.trackName,
+      album: job.albumName ?? "",
+      ...librarySongField(streamPath, job),
+    });
   }
   return lyricsLookupFor(item.track);
 }
@@ -1827,11 +1977,17 @@ function lyricsMarkOf(trackId: string): LyricsMark | undefined {
 }
 
 /**
- * Whether a song's lyrics are due to be asked for: never asked, or Aurral
- * had none and the wait for that many misses in a row has passed.
+ * Whether a song's lyrics are due to be asked for: never asked, asked without
+ * its Library ids, or Aurral had none and the wait for that many misses in a
+ * row has passed.
  */
-function lyricsDue(mark: LyricsMark | undefined, now: number): boolean {
+function lyricsDue(
+  mark: LyricsMark | undefined,
+  streamPath: string,
+  now: number,
+): boolean {
   if (!mark) return true;
+  if (!mark.idAware && libraryIdsOf(streamPath) === null) return true;
   if (mark.found) return false;
   const waits = LYRICS_RECHECK_DAYS;
   const days = waits[Math.min(mark.missesInARow, waits.length) - 1];
@@ -1839,19 +1995,68 @@ function lyricsDue(mark: LyricsMark | undefined, now: number): boolean {
 }
 
 /** A saved file whose lyrics are due, with what to ask for them. */
-function nextLyricsToSave(): [string, LyricsLookup] | null {
+function nextLyricsToSave(): {
+  item: SavedItem;
+  trackId: string;
+  lookup: LyricsLookup;
+} | null {
   const now = Date.now();
   for (const item of itemsOf(snapshot)) {
     for (const id of trackIdsOf(item)) {
       const file = snapshot.files[id];
       if (!file || file.bytes === null || lyricsInFlight.has(id)) continue;
-      if (!lyricsDue(lyricsMarkOf(id), now)) continue;
+      if (!lyricsDue(lyricsMarkOf(id), file.streamPath, now)) continue;
       if ((lyricsAttempts.get(id) ?? 0) >= MAX_ATTEMPTS) continue;
       const lookup = lyricsLookupOf(item, id);
-      if (lookup) return [id, lookup];
+      if (lookup) return { item, trackId: id, lookup };
     }
   }
   return null;
+}
+
+/** Whether to read a playlist again before asking for a song with no ids. */
+function libraryIdsDue(playlistId: string): boolean {
+  const readAt = libraryIdReads.get(playlistId);
+  return (
+    (readAt === undefined || Date.now() - readAt >= DAY_MS) &&
+    (lyricsAttempts.get(playlistId) ?? 0) < MAX_ATTEMPTS
+  );
+}
+
+/**
+ * Gives a saved playlist's songs their Library ids, for lyrics that are in
+ * the files. One saved before Aurral sent the ids, or before the Library had
+ * a song, has none.
+ */
+async function readLibraryIds(playlistId: string): Promise<void> {
+  const generation = libraryGeneration;
+  let rows: FlowJob[] = [];
+  try {
+    rows = await getPlaylistJobs(playlistId);
+  } catch (error) {
+    if (generation !== libraryGeneration) return;
+    // The playlist is gone from the server, so its songs go by name.
+    if (!(error instanceof ApiError && error.status === 404)) {
+      lyricsLookupFailed(playlistId, error);
+      return;
+    }
+  }
+  if (generation !== libraryGeneration) return;
+  libraryIdReads.set(playlistId, Date.now());
+  const rowsById = new Map(rows.map((row) => [row.id, row]));
+  const withIds = (job: FlowJob): FlowJob => {
+    const { libraryAlbumId, libraryTrackId } = rowsById.get(job.id) ?? {};
+    return libraryAlbumId && libraryTrackId
+      ? { ...job, libraryAlbumId, libraryTrackId }
+      : job;
+  };
+  commit({
+    items: snapshot.items.map((item) =>
+      item.kind === "playlist" && item.id === playlistId
+        ? { ...item, jobs: item.jobs.map(withIds) }
+        : item,
+    ),
+  });
 }
 
 /**
@@ -1874,7 +2079,16 @@ async function saveWaitingLyrics(): Promise<void> {
     ) {
       const next = nextLyricsToSave();
       if (!next) break;
-      void saveLyrics(...next);
+      const { item, trackId, lookup } = next;
+      if (
+        item.kind === "playlist" &&
+        !lookup.libraryTrackId &&
+        libraryIdsDue(item.id)
+      ) {
+        await readLibraryIds(item.id);
+        continue;
+      }
+      void saveLyrics(trackId, lookup);
     }
   } catch {
   } finally {
@@ -1912,6 +2126,16 @@ function waitAfterLyricsFailure(): void {
   }, wait);
 }
 
+/**
+ * `id` is the song's, or its playlist's. A lost connection says nothing about
+ * either, so it costs no try.
+ */
+function lyricsLookupFailed(id: string, error: unknown): void {
+  const status = error instanceof ApiError ? error.status : 0;
+  if (status !== 0) lyricsAttempts.set(id, (lyricsAttempts.get(id) ?? 0) + 1);
+  waitAfterLyricsFailure();
+}
+
 function stopLyricsRetry(): void {
   if (lyricsRetry !== null) clearTimeout(lyricsRetry);
   lyricsRetry = null;
@@ -1936,12 +2160,7 @@ async function saveLyrics(
       if (first) writeLyricsMarks();
     }
   } catch (error) {
-    // A lost connection says nothing about the song, so it costs no try.
-    const status = error instanceof ApiError ? error.status : 0;
-    if (status !== 0) {
-      lyricsAttempts.set(trackId, (lyricsAttempts.get(trackId) ?? 0) + 1);
-    }
-    waitAfterLyricsFailure();
+    lyricsLookupFailed(trackId, error);
   } finally {
     lyricsInFlight.delete(trackId);
     // The rest wait together, unless there are plenty or nothing will run
@@ -1968,10 +2187,13 @@ async function keepLyrics(
   const current = () =>
     generation === lyricsGeneration && snapshot.files[trackId] !== undefined;
   if (!current()) return null;
+  const checkedAt = Date.now();
   if (!lyrics) {
     const before = lyricsMarkOf(trackId);
-    const missesInARow = before && !before.found ? before.missesInARow + 1 : 1;
-    return { found: false, checkedAt: Date.now(), missesInARow };
+    // Asked again with its Library ids: a miss now doesn't undo the copy.
+    if (before?.found) return { found: true, checkedAt, idAware: true };
+    const missesInARow = (before?.missesInARow ?? 0) + 1;
+    return { found: false, checkedAt, missesInARow, idAware: true };
   }
   const startGeneration = libraryGeneration;
   await writeLyricsFile(trackId, lyrics);
@@ -1981,7 +2203,7 @@ async function keepLyrics(
     if (startGeneration === libraryGeneration) deleteLyricsFile(trackId);
     return null;
   }
-  return { found: true, checkedAt: Date.now() };
+  return { found: true, checkedAt, idAware: true };
 }
 
 /**
@@ -2030,6 +2252,7 @@ function forgetLyrics(): void {
 function dropLyricsWork(): void {
   lyricsGeneration += 1;
   lyricsAttempts.clear();
+  libraryIdReads.clear();
   pendingLyricsMarks.clear();
   stopLyricsRetry();
 }
@@ -2171,6 +2394,47 @@ export function useIsSaved(
   const getSaved = () =>
     !!id && findStatus(snapshot, kind, id)?.state === "saved";
   return useSyncExternalStore(subscribe, getSaved, getSaved);
+}
+
+function savedAlbumIn(
+  state: Snapshot,
+  ref: string | null,
+  mbid: string | null,
+): SavedAlbum | null {
+  if (!ref && !mbid) return null;
+  return (
+    itemsOf(state).find(
+      (item): item is SavedAlbum =>
+        item.kind === "album" &&
+        (ref ? item.id === ref : item.route.albumMbid === mbid) &&
+        statusOf(state, item).state === "saved",
+    ) ?? null
+  );
+}
+
+/**
+ * The album an album link names, once every file of it is on the phone. A
+ * link with a page `ref` names that album alone, as another edition lists
+ * other songs. One with only a release group, as a playlist song's has, takes
+ * any of its editions. Null otherwise, and for a null link.
+ */
+export function useSavedAlbum(
+  link: { ref: string | null; mbid: string | null } | null,
+): SavedAlbum | null {
+  const ref = link?.ref ?? null;
+  const mbid = link?.mbid ?? null;
+  const getAlbum = () => savedAlbumIn(snapshot, ref, mbid);
+  return useSyncExternalStore(subscribe, getAlbum, getAlbum);
+}
+
+/**
+ * Whether the phone has any music by an artist, so a link to the artist's page
+ * has something to show offline. False for a null link.
+ */
+export function useHasSavedMusicBy(artist: SongArtistLink | null): boolean {
+  const getHas = () =>
+    !!artist && hasSavedMusicBy(artist, itemsOf(snapshot), savedTrackIds);
+  return useSyncExternalStore(subscribe, getHas, getHas);
 }
 
 /** True when the signed-in account has this track's file on the phone. */

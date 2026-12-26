@@ -20,6 +20,9 @@
   <a href="https://github.com/sponsors/dylfrancis">
     <img src="https://img.shields.io/badge/sponsor-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor" />
   </a>
+  <a href="https://buymeacoffee.com/dylfrancis">
+    <img src="https://img.shields.io/badge/buy%20me%20a%20coffee-ffdd00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" />
+  </a>
 </p>
 
 A mobile app for [Aurral](https://github.com/lklynet/aurral). Discover music, manage your library, and play it from your own server, online or offline.
@@ -28,7 +31,7 @@ A mobile app for [Aurral](https://github.com/lklynet/aurral). Discover music, ma
 
 - **iOS:** join the [TestFlight beta](https://testflight.apple.com/join/wMfHs7zE).
 - **Google Play:** join the [closed testers group](https://groups.google.com/g/aurral-closed-testers) first, then opt in on the [web](https://play.google.com/apps/testing/com.aurral.aurralpocket) or in the [Play Store](https://play.google.com/store/apps/details?id=com.aurral.aurralpocket).
-- **Android APK:** download it from the [latest release](https://github.com/dylfrancis/aurral-pocket/releases/latest), or add this repo to [Obtainium](https://github.com/ImranR98/Obtainium) to get each release automatically. The APK and the Play build are signed with different keys, so to switch, uninstall first. That signs you out and removes offline saves.
+- **Android APK:** download it from the [latest release](https://github.com/dylfrancis/aurral-pocket/releases/latest), or add this repo to [Obtainium](https://github.com/ImranR98/Obtainium) to get each release automatically. Each release has one APK per processor type: almost every phone needs `arm64-v8a`. Obtainium picks the right one for you. The APK and the Play build are signed with different keys, so to switch, uninstall first. That signs you out and removes offline saves.
 
 ### Nightly builds
 
@@ -36,11 +39,11 @@ A nightly build comes out each night a feature or fix lands on `main`, so you ge
 
 - **iOS:** join the [nightly TestFlight beta](https://testflight.apple.com/join/xpBRYR4y).
 - **Google Play:** join the [nightly testers group](https://groups.google.com/g/aurral-closed-nightly-testers) first, then opt in on the [web](https://play.google.com/apps/testing/com.aurral.aurralpocket) or in the [Play Store](https://play.google.com/store/apps/details?id=com.aurral.aurralpocket).
-- **Android APK:** turn on Include prereleases for this repo in Obtainium, or download the APK from the newest nightly prerelease on the [releases page](https://github.com/dylfrancis/aurral-pocket/releases).
+- **Android APK:** turn on Include prereleases for this repo in Obtainium, or download your phone's APK from the newest nightly prerelease on the [releases page](https://github.com/dylfrancis/aurral-pocket/releases).
 
 ## Compatibility
 
-Each release targets one Aurral version, pinned in [`.aurral-version`](./.aurral-version) (currently **3.4.0**). Older servers aren't supported. Settings → About shows the pinned version and your server's.
+Each release targets one Aurral version, pinned in [`.aurral-version`](./.aurral-version) (currently **3.5.2**). Older servers aren't supported. Settings → About shows the pinned version and your server's.
 
 ## Features
 
@@ -123,7 +126,7 @@ CI runs both `npm test` and `npm run test:android`, so run both before pushing. 
 
 ### API contract check
 
-`check:api-contract` calls every endpoint pocket uses on the pinned Aurral version. It fails when a route is gone, a response loses a key or changes a type, or the server reports an API version or feature pocket doesn't know. CI runs it on pull requests that touch `lib/api/`, on pushes to `main`, and weekly.
+`check:api-contract` calls every endpoint pocket uses on the pinned Aurral version. It fails when a route is gone, a response loses a key or changes a type, or the server reports an API version or feature pocket doesn't know. CI runs it on pull requests that touch `lib/api/`, on pushes to `main` and release branches, and weekly.
 
 To run it locally:
 
@@ -150,23 +153,24 @@ Use a fresh container each time. Aurral allows 10 logins per 15 minutes, and the
 app/              Expo Router routes: (auth) sign-in, and (app) with the tabs and the now playing modal
 components/       UI components, grouped by feature
 constants/        Theme, platform, and navigation constants
-contexts/         Auth and theme providers
+contexts/         Auth and Now Playing providers
 hooks/            Hooks, grouped by feature
 lib/              API client, player, offline saves, and domain logic
 modules/shazam/   Local Expo module wrapping ShazamKit on iOS and Android
 modules/link-settings/ Local Expo module reading Android's Open by default state
 modules/tailscale/ Local Expo module wrapping the gateway and client certificates
+modules/react-native-nitro-player/ The audio engine, Pocket's copy of react-native-nitro-player (see its POCKET.md)
 gateway/          Go: the in-app Tailscale node, client certificates, and the loopback proxy
 plugins/          Expo config plugins (background audio)
 patches/          patch-package fixes for dependencies
-scripts/          API contract check, Shazam setup and the gateway build
+scripts/          API contract check, Shazam setup, the gateway build and the engine's update and iOS tests
 docs/             Privacy policy and the Docker test stack
 assets/           Images and fonts
 __tests__/        Jest tests
 test-support/     Shared Jest mocks
 ```
 
-Built with Expo SDK 58 (React Native 0.88, React 19.3), Expo Router, TanStack Query, Reanimated and `react-native-nitro-player`.
+Built with Expo SDK 58 (React Native 0.88, React 19.3), Expo Router, TanStack Query, Reanimated and a copy of `react-native-nitro-player`.
 
 ## Contributing
 
@@ -174,7 +178,7 @@ Contributions are welcome. [CONTRIBUTING.md](./CONTRIBUTING.md) covers how to pr
 
 ## Sponsor
 
-If Pocket is useful to you, you can support its development through [GitHub Sponsors](https://github.com/sponsors/dylfrancis).
+If Pocket is useful to you, you can support its development through [GitHub Sponsors](https://github.com/sponsors/dylfrancis) or [Buy Me a Coffee](https://buymeacoffee.com/dylfrancis).
 
 ## AI disclosure
 

@@ -1,8 +1,13 @@
+jest.mock("@/lib/api/activity", () => ({
+  getActivityPage: jest.fn(),
+}));
+
 jest.mock("@/lib/api/library", () => ({
+  cancelAurralAlbum: jest.fn(() => Promise.resolve({ cancelledJobIds: [] })),
   deleteAurralAlbum: jest.fn(() => Promise.resolve({})),
   deleteLibraryTrack: jest.fn(() => Promise.resolve({ success: true })),
   researchAurralAlbum: jest.fn(() => Promise.resolve(null)),
-  getDownloadStatuses: jest.fn(() => Promise.resolve({})),
+  getAlbumDownloadStatus: jest.fn(),
   updateLibraryFavorites: jest.fn(() => Promise.resolve({})),
   favoriteEntityId: jest.requireActual("@/lib/api/library").favoriteEntityId,
   getAlbumEditions: jest.fn(() =>
@@ -21,6 +26,7 @@ jest.mock("@/lib/api/library", () => ({
 
 jest.mock("@/lib/api/plugins", () => ({
   getPluginActions: jest.fn(),
+  getAlbumGroups: jest.fn(),
   runPluginAction: jest.fn(),
 }));
 
@@ -42,18 +48,17 @@ jest.mock("@/hooks/library/use-cover-art-url", () => ({
   useCoverArtUrl: jest.fn(() => ({ url: null, isLoading: false })),
 }));
 
-jest.mock("@/hooks/library/use-play-track", () => ({
-  usePlayTrack: jest.fn(() => jest.fn()),
+const mockStartQueue = jest.fn();
+jest.mock("@/hooks/player/use-start-queue", () => ({
+  useStartQueue: () => mockStartQueue,
 }));
 
-const mockPlayAlbum = jest.fn();
-const mockShuffleAlbum = jest.fn();
+const mockPlayItemsNext = jest.fn();
 jest.mock("@/hooks/library/use-queue-actions", () => ({
   useQueueActions: jest.fn(() => ({
-    playNext: jest.fn(),
-    addToQueue: jest.fn(),
-    playAlbum: (...args: unknown[]) => mockPlayAlbum(...args),
-    shuffleAlbum: (...args: unknown[]) => mockShuffleAlbum(...args),
+    playItemsNext: (...args: unknown[]) => mockPlayItemsNext(...args),
+    addItemsToQueue: jest.fn(),
+    queueSong: jest.fn(),
   })),
 }));
 
@@ -69,6 +74,7 @@ jest.mock("@/hooks/use-color-scheme", () => ({
 jest.mock("expo-haptics", () => ({
   impactAsync: jest.fn(),
   notificationAsync: jest.fn(),
+  selectionAsync: jest.fn(),
   ImpactFeedbackStyle: { Medium: "medium" },
   NotificationFeedbackType: { Warning: "warning" },
 }));
@@ -184,14 +190,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as Burnt from "burnt";
 import { AlbumDetailScreen } from "@/components/library/AlbumDetailScreen";
 import { CoverArtImage } from "@/components/library/CoverArtImage";
-import { PlayerColors } from "@/components/player/player-colors";
+import { PLAYER_FOREGROUND } from "@/components/player/player-colors";
 import { useLibraryAlbum } from "@/hooks/library/use-library-albums";
 import { useLibraryTracks } from "@/hooks/library/use-library-tracks";
+import { getActivityPage } from "@/lib/api/activity";
 import {
+  cancelAurralAlbum,
   deleteAurralAlbum,
   deleteLibraryTrack,
+  getAlbumDownloadStatus,
   getAlbumEditions,
-  getDownloadStatuses,
   getReleaseGroupPreviews,
   getReleaseGroupTracks,
   requestTrackDownload,
@@ -199,23 +207,33 @@ import {
   setAlbumEdition,
   updateLibraryFavorites,
 } from "@/lib/api/library";
-import { getPluginActions, runPluginAction } from "@/lib/api/plugins";
+import {
+  getAlbumGroups,
+  getPluginActions,
+  runPluginAction,
+} from "@/lib/api/plugins";
+import { resetAlbumGroupsViewForTests } from "@/hooks/plugins/use-album-groups";
+import type { AlbumGroups } from "@/lib/types/plugins";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { albumRouteParams } from "@/lib/library-read";
-import { setAuthToken, setBaseUrl } from "@/lib/api/client";
+import { ApiError, setAuthToken, setBaseUrl } from "@/lib/api/client";
 import {
   forgetSavedLibrary,
   setSavedLibraryUser,
 } from "@/lib/offline/saved-library";
 import { downloads, fakeFileExists } from "@/test-support/expo-file-system";
-import { libraryKeys } from "@/lib/query-keys";
+import { activityKeys, libraryKeys } from "@/lib/query-keys";
+import type { ActivityItem } from "@/lib/types/activity";
 import type { Album, Track } from "@/lib/types/library";
 
+const mockGetActivityPage = getActivityPage as jest.Mock;
+const mockCancelAurralAlbum = cancelAurralAlbum as jest.Mock;
 const mockUseLibraryAlbum = useLibraryAlbum as jest.Mock;
 const mockUseLibraryTracks = useLibraryTracks as jest.Mock;
 const mockDeleteAurralAlbum = deleteAurralAlbum as jest.Mock;
 const mockDeleteLibraryTrack = deleteLibraryTrack as jest.Mock;
 const mockResearchAurralAlbum = researchAurralAlbum as jest.Mock;
-const mockGetDownloadStatuses = getDownloadStatuses as jest.Mock;
+const mockGetAlbumDownloadStatus = getAlbumDownloadStatus as jest.Mock;
 const mockCoverArtImage = CoverArtImage as unknown as jest.Mock;
 const mockUpdateLibraryFavorites = updateLibraryFavorites as jest.Mock;
 const mockGetAlbumEditions = getAlbumEditions as jest.Mock;
@@ -225,6 +243,7 @@ const mockSetAlbumEdition = setAlbumEdition as jest.Mock;
 const mockRequestTrackDownload = requestTrackDownload as jest.Mock;
 const mockGetPluginActions = getPluginActions as jest.Mock;
 const mockRunPluginAction = runPluginAction as jest.Mock;
+const mockGetAlbumGroups = getAlbumGroups as jest.Mock;
 
 const album: Album = {
   id: "14",
@@ -240,9 +259,25 @@ const album: Album = {
   statistics: { trackCount: 10, sizeOnDisk: 0, percentOfTracks: 0 },
 };
 
-/** Open the page the way every caller does: through albumRouteParams. */
-async function openAlbumPage(album: Album, artistMbid = "artist-mb") {
-  mockParams = albumRouteParams(album, "Radiohead", artistMbid);
+/** What Play, Shuffle or a tapped row last queued. */
+function queuedIds(): string[] {
+  return mockStartQueue.mock.calls[0][0].map((item: { id: string }) => item.id);
+}
+
+function serveQueue(items: ActivityItem[], total = items.length) {
+  mockGetActivityPage.mockResolvedValue({ items, total, paused: false });
+}
+
+/**
+ * Open the page the way every caller does: through albumRouteParams, with the
+ * status the calling row showed.
+ */
+async function openAlbumPage(
+  album: Album,
+  artistMbid = "artist-mb",
+  rowStatus?: string,
+) {
+  mockParams = albumRouteParams(album, "Radiohead", artistMbid, rowStatus);
   mockUseLibraryAlbum.mockReturnValue({ data: album });
   const queryClient = new QueryClient({
     // React Query's default 5-minute gc timer outlives the test and keeps
@@ -261,15 +296,26 @@ async function openAlbumPage(album: Album, artistMbid = "artist-mb") {
   return queryClient;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   jest.clearAllMocks();
+  // Which album view was picked lives past a test, as past an album.
+  resetAlbumGroupsViewForTests();
+  await AsyncStorage.clear();
   mockHasPermission.mockReturnValue(true);
   mockUseLibraryTracks.mockReturnValue({ data: [], isLoading: false });
   mockCanAddToPlaylist = false;
+  // Signed in, so each song has a URL to play.
+  setBaseUrl("https://test.example");
+  setAuthToken("test-token");
   // clearAllMocks keeps a test's edition, which would list rows in the next.
   mockGetReleaseGroupTracks.mockResolvedValue([]);
   mockGetReleaseGroupPreviews.mockResolvedValue({});
-  mockGetPluginActions.mockResolvedValue([]);
+  // clearAllMocks keeps the last test's answer, whose download would go on.
+  mockGetAlbumDownloadStatus.mockRejectedValue(
+    new ApiError(404, "Album was not found in the library"),
+  );
+  serveQueue([]);
+  mockGetPluginActions.mockResolvedValue({ actions: [], albumGroups: false });
   mockRunPluginAction.mockResolvedValue("Noted");
   jest.spyOn(Alert, "alert").mockImplementation((_title, _message, buttons) => {
     buttons?.find((button) => button.style === "destructive")?.onPress?.();
@@ -281,11 +327,355 @@ afterEach(() => {
 });
 
 describe("AlbumDetailScreen", () => {
+  describe("an album on its way to the server", () => {
+    const song = (
+      trackName: string,
+      statusLabel: string,
+      trackNumber: number,
+    ) => ({
+      id: trackName,
+      kind: "track_download",
+      title: `${statusLabel} ${trackName}`,
+      trackName,
+      trackNumber,
+      statusLabel,
+      status:
+        { Downloaded: "completed", Queued: "pending" }[statusLabel] ??
+        "processing",
+      playlistId: "library",
+      libraryAlbumId: "14",
+    });
+    const albumRow = (children: object[]) =>
+      ({
+        ...song("In Rainbows", "Downloading", 1),
+        id: "grab",
+        kind: "album_download",
+        children,
+      }) as unknown as ActivityItem;
+
+    beforeEach(() => {
+      mockGetAlbumDownloadStatus.mockResolvedValue({
+        status: "downloading",
+        canCancel: true,
+        counts: {
+          total: 3,
+          available: 0,
+          pending: 1,
+          downloading: 1,
+          done: 1,
+          cancel_requested: 0,
+        },
+      });
+      serveQueue([
+        albumRow([
+          song("15 Step", "Downloaded", 1),
+          song("Bodysnatchers", "Downloading", 2),
+          song("Nude", "Queued", 3),
+        ]),
+      ]);
+    });
+
+    it("counts its songs on the chip, and lists each one behind it", async () => {
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      expect(
+        screen.getByText("On your server · Downloading 2 songs"),
+      ).toBeTruthy();
+      expect(screen.getByLabelText("15 Step, Downloaded")).toBeTruthy();
+      expect(screen.getByLabelText("Bodysnatchers, Downloading")).toBeTruthy();
+      expect(screen.getByLabelText("Nude, Queued")).toBeTruthy();
+
+      await fireEvent.press(screen.getByText("Show in Activity"));
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith("/activity"));
+    });
+
+    it("reads its songs again as soon as fewer are left", async () => {
+      const queryClient = await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+      expect(screen.getByLabelText("Bodysnatchers, Downloading")).toBeTruthy();
+
+      serveQueue([
+        albumRow([
+          song("15 Step", "Downloaded", 1),
+          song("Bodysnatchers", "Downloaded", 2),
+          song("Nude", "Downloading", 3),
+        ]),
+      ]);
+      mockGetAlbumDownloadStatus.mockResolvedValue({
+        status: "downloading",
+        counts: {
+          total: 3,
+          available: 0,
+          pending: 0,
+          downloading: 1,
+          done: 2,
+          cancel_requested: 0,
+        },
+      });
+      // Only the status, as its own poll reads it.
+      await act(() =>
+        queryClient.invalidateQueries({
+          queryKey: libraryKeys.downloadStatusesAll(),
+        }),
+      );
+
+      expect(await screen.findByText("Downloading 1 song")).toBeTruthy();
+      expect(
+        await screen.findByLabelText("Bodysnatchers, Downloaded"),
+      ).toBeTruthy();
+    });
+
+    it("stops the download only once confirmed", async () => {
+      await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+      const stop = () =>
+        act(async () => {
+          fireEvent.press(screen.getByText("Stop Download"));
+        });
+
+      jest
+        .spyOn(Alert, "alert")
+        .mockImplementationOnce((_title, _message, buttons) => {
+          buttons?.find((button) => button.style === "cancel")?.onPress?.();
+        });
+      await stop();
+      expect(Alert.alert).toHaveBeenCalledWith(
+        "Stop Downloading “In Rainbows”?",
+        undefined,
+        expect.anything(),
+      );
+      expect(mockCancelAurralAlbum).not.toHaveBeenCalled();
+      expect(screen.getByText("Stop Download")).toBeTruthy();
+
+      await stop();
+      expect(mockCancelAurralAlbum).toHaveBeenCalledWith("14");
+      await waitFor(() =>
+        expect(screen.queryByText("Stop Download")).toBeNull(),
+      );
+    });
+
+    it("says when the server won't stop the download, and still shows it", async () => {
+      mockCancelAurralAlbum.mockRejectedValueOnce(new Error("Server error"));
+      await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      await act(async () => {
+        fireEvent.press(screen.getByText("Stop Download"));
+      });
+
+      await waitFor(() =>
+        expect(Burnt.toast).toHaveBeenCalledWith({
+          title: "Couldn't stop the download",
+          message: undefined,
+          preset: "error",
+        }),
+      );
+      expect(screen.getByText("Downloading 2 songs")).toBeTruthy();
+    });
+
+    it("shows the songs as loading until the queue answers", async () => {
+      let answer: (page: object) => void = () => {};
+      mockGetActivityPage.mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      expect(screen.getByLabelText("Loading")).toBeTruthy();
+      expect(screen.queryByText(/^Couldn’t load|further down/)).toBeNull();
+
+      await act(async () =>
+        answer({
+          items: [albumRow([song("Nude", "Queued", 3)])],
+          total: 1,
+          paused: false,
+        }),
+      );
+      expect(await screen.findByLabelText("Nude, Queued")).toBeTruthy();
+      expect(screen.queryByLabelText("Loading")).toBeNull();
+    });
+
+    it("offers a stop only when Aurral says this account may, whatever its permissions", async () => {
+      mockHasPermission.mockImplementation((name) => name !== "addAlbum");
+      const queryClient = await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+      expect(screen.getByText("Stop Download")).toBeTruthy();
+
+      // Its own songs are done, and another account's are still on their way.
+      mockHasPermission.mockReturnValue(true);
+      mockGetAlbumDownloadStatus.mockResolvedValue({
+        status: "downloading",
+        canCancel: false,
+      });
+      await act(() =>
+        queryClient.invalidateQueries({
+          queryKey: libraryKeys.downloadStatusesAll(),
+        }),
+      );
+
+      await waitFor(() =>
+        expect(screen.queryByText("Stop Download")).toBeNull(),
+      );
+      expect(screen.getByText("Show in Activity")).toBeTruthy();
+    });
+
+    it("says the songs are being added once they've all downloaded", async () => {
+      mockGetAlbumDownloadStatus.mockResolvedValue({
+        status: "downloading",
+        counts: {
+          total: 3,
+          available: 0,
+          pending: 0,
+          downloading: 0,
+          done: 3,
+          cancel_requested: 0,
+        },
+      });
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("Adding to Library…"));
+
+      expect(screen.getByText(/^The downloads have finished/)).toBeTruthy();
+      expect(screen.queryByText("Stop Download")).toBeNull();
+    });
+
+    it("still shows the download when its songs can't be read", async () => {
+      mockGetActivityPage.mockRejectedValue(new Error("offline"));
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      expect(await screen.findByText("Couldn’t load its songs.")).toBeTruthy();
+      expect(screen.getByText("Stop Download")).toBeTruthy();
+    });
+
+    it("says its songs couldn't be read though an older queue is on hand", async () => {
+      const queryClient = await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+      queryClient.setQueryData(activityKeys.downloads(), {
+        items: [],
+        total: 0,
+      });
+
+      mockGetActivityPage.mockRejectedValue(new Error("offline"));
+      await act(() =>
+        queryClient.invalidateQueries({ queryKey: activityKeys.downloads() }),
+      );
+
+      expect(await screen.findByText("Couldn’t load its songs.")).toBeTruthy();
+    });
+
+    it("says where its songs are when the queue is too long to reach them", async () => {
+      serveQueue([], 250);
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      expect(await screen.findByText(/further down/)).toBeTruthy();
+    });
+
+    it("tells an open sheet when the whole album is in", async () => {
+      const withFile = (id: string, trackName: string) => ({
+        id,
+        trackName,
+        title: trackName,
+        trackNumber: Number(id),
+        hasFile: true,
+        streamPath: `/library/stream/14/${id}`,
+      });
+      const queryClient = await openAlbumPage({
+        ...album,
+        statistics: { trackCount: 1, sizeOnDisk: 0, percentOfTracks: 0 },
+      });
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      mockUseLibraryTracks.mockReturnValue({
+        data: [withFile("1", "15 Step")],
+        isLoading: false,
+      });
+      mockGetAlbumDownloadStatus.mockResolvedValue({ status: "complete" });
+      await act(() =>
+        queryClient.invalidateQueries({
+          queryKey: libraryKeys.downloadStatusesAll(),
+        }),
+      );
+
+      expect(
+        await screen.findByText("The whole album is in your Library."),
+      ).toBeTruthy();
+      expect(screen.getByText("Complete")).toBeTruthy();
+    });
+
+    it("tells an open sheet when the download ends short", async () => {
+      const queryClient = await openAlbumPage(album);
+      await fireEvent.press(await screen.findByText("Downloading 2 songs"));
+
+      mockGetAlbumDownloadStatus.mockResolvedValue({ status: "partial" });
+      await act(() =>
+        queryClient.invalidateQueries({
+          queryKey: libraryKeys.downloadStatusesAll(),
+        }),
+      );
+
+      expect(await screen.findByText(/^Nothing is on its way/)).toBeTruthy();
+      expect(screen.queryByText("Nude, Queued")).toBeNull();
+    });
+  });
+
+  // As with no connection: nothing about the download can be read.
+  it.each([
+    ["the status its row showed", "downloading", "Downloading…"],
+    ["its own status without one", undefined, "Monitored"],
+  ])(
+    "shows %s when the album's own can't be read",
+    async (_name, rowStatus, chip) => {
+      mockGetAlbumDownloadStatus.mockRejectedValue(new Error("offline"));
+      mockGetActivityPage.mockRejectedValue(new Error("offline"));
+
+      await openAlbumPage(album, "artist-mb", rowStatus);
+
+      expect(await screen.findByText(chip)).toBeTruthy();
+      if (!rowStatus) return;
+      await fireEvent.press(screen.getByText(chip));
+      expect(await screen.findByText("Couldn’t load its songs.")).toBeTruthy();
+    },
+  );
+
+  it("looks for the download again once one of its songs is asked for", async () => {
+    mockGetAlbumDownloadStatus.mockResolvedValue({ status: "partial" });
+    mockUseLibraryTracks.mockReturnValue({
+      data: [
+        {
+          id: "9",
+          mbid: "mb-9",
+          trackName: "Nude",
+          title: "Nude",
+          trackNumber: 3,
+          hasFile: false,
+        },
+      ],
+      isLoading: false,
+    });
+    await openAlbumPage(album);
+    expect(await screen.findByText("Monitored")).toBeTruthy();
+    expect(mockGetActivityPage).not.toHaveBeenCalled();
+
+    mockGetAlbumDownloadStatus.mockResolvedValue({ status: "queued" });
+    await act(async () => {
+      fireEvent.press(screen.getByLabelText("Add Nude to Library"));
+    });
+
+    expect(await screen.findByText("Queued")).toBeTruthy();
+  });
+
   describe("an album Aurral manages", () => {
     beforeEach(() => {
-      mockGetDownloadStatuses.mockResolvedValue({
-        "14": { status: "cancelled" },
-      });
+      mockGetAlbumDownloadStatus.mockResolvedValue({ status: "cancelled" });
     });
 
     it("sends re-search and delete by its Library id, and deletes the files", async () => {
@@ -324,8 +714,9 @@ describe("AlbumDetailScreen", () => {
     });
 
     it("offers an unmonitored album that isn't out yet for when it's out", async () => {
-      mockGetDownloadStatuses.mockResolvedValue({
-        "14": { status: "unreleased", releaseDate: "2099-06-01" },
+      mockGetAlbumDownloadStatus.mockResolvedValue({
+        status: "unreleased",
+        releaseDate: "2099-06-01",
       });
       await openAlbumPage({
         ...album,
@@ -535,14 +926,15 @@ describe("AlbumDetailScreen", () => {
   });
 
   it("reads the album's status by its Library id and says when an unreleased one downloads", async () => {
-    mockGetDownloadStatuses.mockResolvedValue({
-      "14": { status: "unreleased", releaseDate: "2027-03-05" },
+    mockGetAlbumDownloadStatus.mockResolvedValue({
+      status: "unreleased",
+      releaseDate: "2027-03-05",
     });
 
     await openAlbumPage({ ...album, releaseDate: "2027-03-05" });
 
     expect(await screen.findByText("Downloads Mar 5, 2027")).toBeTruthy();
-    expect(mockGetDownloadStatuses).toHaveBeenCalledWith(["14"]);
+    expect(mockGetAlbumDownloadStatus).toHaveBeenCalledWith("14");
   });
 
   it("loads the hero cover from the server's artwork path, from the live record once it loads", async () => {
@@ -617,22 +1009,38 @@ describe("AlbumDetailScreen", () => {
 
     await fireEvent.press(screen.getByText("Play"));
 
-    expect(mockPlayAlbum).toHaveBeenCalledWith(
-      expect.any(Array),
+    expect(mockStartQueue).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          id: "1",
+          coverPath: "/api/library/albums/14/cover?v=1",
+        }),
+      ],
       expect.objectContaining({
         coverPath: "/api/library/albums/14/cover?v=1",
       }),
+      { shuffled: false },
     );
   });
 
   it("shuffles the album from the icon-only button", async () => {
-    const tracks = [{ id: "1", trackName: "Nude", hasFile: true }];
-    mockUseLibraryTracks.mockReturnValue({ data: tracks, isLoading: false });
+    mockUseLibraryTracks.mockReturnValue({
+      data: [
+        {
+          id: "1",
+          trackName: "Nude",
+          hasFile: true,
+          streamPath: "/library/stream/14/1",
+        },
+      ],
+      isLoading: false,
+    });
     await openAlbumPage(album);
 
     await fireEvent.press(screen.getByLabelText("Shuffle In Rainbows"));
 
-    expect(mockShuffleAlbum).toHaveBeenCalledWith(tracks, expect.anything());
+    expect(queuedIds()).toEqual(["1"]);
+    expect(mockStartQueue.mock.calls[0][2]).toEqual({ shuffled: true });
   });
 
   it("runs a plugin's album action on the Library album", async () => {
@@ -643,7 +1051,10 @@ describe("AlbumDetailScreen", () => {
       label: "Note this album",
       target: "album",
     };
-    mockGetPluginActions.mockResolvedValue([noteAlbum]);
+    mockGetPluginActions.mockResolvedValue({
+      actions: [noteAlbum],
+      albumGroups: false,
+    });
     await openAlbumPage(album);
 
     await fireEvent.press(await screen.findByText("Note this album"));
@@ -736,13 +1147,76 @@ describe("AlbumDetailScreen", () => {
         },
       });
 
-      expect(await screen.findByLabelText("Preview Karma Police")).toBeTruthy();
+      expect(
+        await screen.findByLabelText("Karma Police, preview"),
+      ).toBeTruthy();
       expect(screen.getByText("2007 · 2/3 tracks")).toBeTruthy();
       const count = StyleSheet.flatten(
         screen.getByText("2/3 tracks").props.style,
       );
-      expect(count.color).toBe(PlayerColors.dark.warning);
+      expect(count.color).toBe(PLAYER_FOREGROUND.dark.warning);
       expect(screen.getByText("Monitored")).toBeTruthy();
+    });
+
+    it("plays previews of a dropped song and a listed one with no file, in their places", async () => {
+      mockUseLibraryTracks.mockReturnValue({
+        data: [
+          { ...song("100", "Airbag"), mbid: "rec-1" },
+          {
+            ...song("102", "Lucky"),
+            mbid: "rec-3",
+            hasFile: false,
+            streamPath: null,
+          },
+        ],
+        isLoading: false,
+      });
+      mockGetReleaseGroupTracks.mockResolvedValue(
+        ["Airbag", "Karma Police", "Lucky"].map((title, index) => ({
+          id: `rec-${index + 1}`,
+          title,
+          trackNumber: index + 1,
+          discNumber: 1,
+          length: 264000,
+          popular: false,
+        })),
+      );
+      mockGetReleaseGroupPreviews.mockResolvedValue({
+        "rec-2": { preview_url: "/api/deezer/preview/2.mp3" },
+      });
+      await openAlbumPage(album);
+
+      expect(await screen.findAllByText("Preview")).toHaveLength(2);
+      await fireEvent.press(screen.getByLabelText("Karma Police, preview"));
+
+      expect(mockStartQueue).toHaveBeenCalledWith(
+        [
+          expect.objectContaining({
+            id: "100",
+            streamPath: "/library/stream/14/100",
+          }),
+          expect.objectContaining({
+            id: "rec-2",
+            title: "Karma Police",
+            artist: "Radiohead",
+            duration: 264,
+            clipPath: "/api/deezer/preview/2.mp3",
+            isPreview: true,
+          }),
+          expect.objectContaining({
+            id: "102",
+            title: "Lucky",
+            isPreview: true,
+          }),
+        ],
+        expect.objectContaining({ albumTitle: "In Rainbows" }),
+        { startId: "rec-2" },
+      );
+
+      await fireEvent.press(screen.getByText("Play Next"));
+      expect(
+        mockPlayItemsNext.mock.calls[0][0].map(({ id }: { id: string }) => id),
+      ).toEqual(["100", "rec-2", "102"]);
     });
 
     it("asks for a dropped song, and a listed one with no file, in this album", async () => {
@@ -887,7 +1361,7 @@ describe("AlbumDetailScreen", () => {
     expect(screen.getByText("View on Last.fm")).toBeTruthy();
     expect(screen.queryByText("Re-search")).toBeNull();
     expect(screen.queryByText("Delete Album")).toBeNull();
-    expect(mockGetDownloadStatuses).not.toHaveBeenCalled();
+    expect(mockGetAlbumDownloadStatus).not.toHaveBeenCalled();
   });
 
   describe("saving offline", () => {
@@ -958,6 +1432,8 @@ describe("AlbumDetailScreen", () => {
       });
       expect(screen.getByText("Saving 0 of 2")).toBeTruthy();
       expect(screen.getByLabelText("Saving offline")).toBeTruthy();
+      // The server's chip stays its own.
+      expect(screen.getByText("Monitored")).toBeTruthy();
 
       await act(async () => {
         downloads.shift()!.finish(30_000_000);
@@ -1044,13 +1520,7 @@ describe("AlbumDetailScreen", () => {
       expect(screen.getByText("Bodysnatchers")).toBeTruthy();
       await fireEvent.press(screen.getByText("Play"));
 
-      expect(mockPlayAlbum).toHaveBeenCalledWith(
-        [
-          expect.objectContaining({ id: "1" }),
-          expect.objectContaining({ id: "2" }),
-        ],
-        expect.anything(),
-      );
+      expect(queuedIds()).toEqual(["1", "2"]);
     });
   });
   it("lists and heads the tracks by their places on the Library's edition", async () => {
@@ -1104,14 +1574,7 @@ describe("AlbumDetailScreen", () => {
     expect(screen.getByText("Disc 1 · Originals")).toBeTruthy();
     expect(mockGetReleaseGroupTracks).toHaveBeenCalledWith("rg-1", undefined);
     await fireEvent.press(screen.getByText("Play"));
-    expect(mockPlayAlbum).toHaveBeenCalledWith(
-      [
-        illegal,
-        { ...romeo, trackNumber: 2 },
-        { ...remix, discNumber: 2, trackNumber: 1 },
-      ],
-      expect.anything(),
-    );
+    expect(queuedIds()).toEqual([illegal.id, romeo.id, remix.id]);
   });
 
   it("names each track's artist under its title, else the album's", async () => {
@@ -1216,6 +1679,151 @@ describe("AlbumDetailScreen", () => {
     );
   });
 
+  describe("a plugin's album groups", () => {
+    const track = (
+      id: string,
+      trackName: string,
+      trackNumber: number,
+      durationMs: number,
+    ) =>
+      ({
+        id,
+        mbid: "",
+        trackName,
+        title: trackName,
+        trackNumber,
+        durationMs,
+        hasFile: true,
+        streamPath: `/library/stream/14/${id}`,
+        artistName: "Berliner Philharmoniker · Herbert von Karajan",
+      }) as Track;
+    const allegro = track(
+      "101",
+      "Symphony No. 4 in E minor, Op. 98: I. Allegro non troppo",
+      1,
+      754_000,
+    );
+    const andante = track(
+      "102",
+      "Symphony No. 4 in E minor, Op. 98: II. Andante moderato",
+      2,
+      690_000,
+    );
+    const overture = track("103", "Academic Festival Overture", 3, 600_000);
+    const byWork: AlbumGroups = {
+      tab: "By work",
+      groups: [
+        {
+          label: "Johannes Brahms",
+          title: "Symphony No. 4 in E minor, Op. 98",
+          detail: "Recorded 1963",
+          tracks: [
+            {
+              trackId: 101,
+              number: "I",
+              title: "Allegro non troppo",
+              artist: "Berliner Philharmoniker",
+            },
+            { trackId: 102, number: "II", title: "Andante moderato" },
+          ],
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      mockGetPluginActions.mockResolvedValue({
+        actions: [],
+        albumGroups: true,
+      });
+      mockGetAlbumGroups.mockResolvedValue(byWork);
+      mockUseLibraryTracks.mockReturnValue({
+        data: [allegro, andante, overture],
+        isLoading: false,
+      });
+    });
+
+    it("lists the album under the plugin's headings, in album order", async () => {
+      await openAlbumPage(album);
+
+      expect(await screen.findByText("By work")).toBeTruthy();
+      expect(mockGetAlbumGroups).toHaveBeenCalledWith("14", expect.anything());
+      expect(screen.getByText("Johannes Brahms")).toBeTruthy();
+      expect(
+        screen.getByText("Symphony No. 4 in E minor, Op. 98"),
+      ).toBeTruthy();
+      expect(screen.getByText("Recorded 1963")).toBeTruthy();
+      // The two movements' lengths together.
+      expect(screen.getByText("24:04")).toBeTruthy();
+      expect(screen.getByText("Allegro non troppo")).toBeTruthy();
+      expect(screen.getByText("Berliner Philharmoniker")).toBeTruthy();
+      expect(screen.getByText("Andante moderato")).toBeTruthy();
+      expect(screen.getAllByText("II").length).toBeGreaterThan(0);
+      expect(screen.getByText("Other tracks")).toBeTruthy();
+      expect(screen.getByText("Academic Festival Overture")).toBeTruthy();
+      expect(screen.queryByText(allegro.trackName)).toBeNull();
+    });
+
+    it("marks the shown view's tab as selected", async () => {
+      await openAlbumPage(album);
+      await screen.findByText("By work");
+
+      expect(
+        screen.getByRole("tab", { name: "By work", selected: true }),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("tab", { name: "By track", selected: false }),
+      ).toBeTruthy();
+    });
+
+    it("plays the album in its order, under the tracks' own names", async () => {
+      await openAlbumPage(album);
+      await screen.findByText("Allegro non troppo");
+
+      await fireEvent.press(screen.getByText("Play"));
+
+      expect(
+        mockStartQueue.mock.calls[0][0].map(
+          ({ title }: { title: string }) => title,
+        ),
+      ).toEqual([allegro.trackName, andante.trackName, overture.trackName]);
+    });
+
+    it("switches to By track, and remembers it", async () => {
+      await openAlbumPage(album);
+
+      await fireEvent.press(await screen.findByText("By track"));
+
+      expect(screen.getByText(allegro.trackName)).toBeTruthy();
+      expect(screen.queryByText("Allegro non troppo")).toBeNull();
+      expect(screen.queryByText("Other tracks")).toBeNull();
+      expect(await AsyncStorage.getItem("album_groups_view")).toBe("tracks");
+    });
+
+    it("keeps the plain list, with no tabs, when the plugin fails", async () => {
+      mockGetAlbumGroups.mockRejectedValue(
+        new Error("Plugin album groups failed"),
+      );
+      await openAlbumPage(album);
+
+      expect(await screen.findByText(allegro.trackName)).toBeTruthy();
+      await waitFor(() => expect(mockGetAlbumGroups).toHaveBeenCalled());
+      expect(screen.queryByText("By work")).toBeNull();
+      expect(screen.queryByText("By track")).toBeNull();
+    });
+
+    it("asks for no groups when no plugin groups albums", async () => {
+      mockGetPluginActions.mockResolvedValue({
+        actions: [],
+        albumGroups: false,
+      });
+      await openAlbumPage(album);
+
+      expect(await screen.findByText(allegro.trackName)).toBeTruthy();
+      expect(mockGetAlbumGroups).not.toHaveBeenCalled();
+      expect(screen.queryByText("By work")).toBeNull();
+    });
+  });
+
   describe("editions", () => {
     const editions = [
       { id: "rel-std", name: "Standard", date: "1997-05-21", trackCount: 12 },
@@ -1288,35 +1896,51 @@ describe("AlbumDetailScreen", () => {
       await screen.findByText("Your Library has the Standard edition.");
     }
 
-    it("lists another edition's tracks, and plays the ones the Library has in its order", async () => {
+    it("leaves a plugin's album groups out of another edition's list", async () => {
+      mockGetPluginActions.mockResolvedValue({
+        actions: [],
+        albumGroups: true,
+      });
+      mockGetAlbumGroups.mockResolvedValue({
+        tab: "By side",
+        groups: [{ title: "Side A", tracks: [{ trackId: 101 }] }],
+      });
+      await openAlbumPage(album);
+      expect(await screen.findByText("Side A")).toBeTruthy();
+
+      await fireEvent.press(
+        await screen.findByLabelText(/^Collector's edition/),
+      );
+      await screen.findByText("Your Library has the Standard edition.");
+
+      expect(screen.queryByText("By side")).toBeNull();
+      expect(screen.queryByText("Side A")).toBeNull();
+    });
+
+    it("lists another edition's tracks, and plays them in its order", async () => {
       await previewCollectorsEdition();
 
       expect(mockGetReleaseGroupTracks).toHaveBeenCalledWith("rg-1", "rel-cx");
-      // The missing track offers its clip, with the edition's popular flag, and
-      // a track the Library has never reads as missing.
+      // Only the missing track is a preview, with the edition's popular flag.
       expect(
-        screen.getByLabelText("Preview Lull, Popular on this album"),
+        screen.getByLabelText("Lull, preview, Popular on this album"),
       ).toBeTruthy();
-      expect(
-        screen.queryByLabelText(
-          "Subterranean Homesick Alien, not in your Library",
-        ),
-      ).toBeNull();
+      expect(screen.getAllByText("Preview")).toHaveLength(1);
       // Switching keeps files the edition doesn't list.
       expect(screen.getByText("From Other Editions")).toBeTruthy();
 
       await fireEvent.press(screen.getByText("Play"));
-      expect(mockPlayAlbum).toHaveBeenCalledWith(
-        [paranoid, airbag, alien, bonus],
-        expect.anything(),
-      );
+      expect(queuedIds()).toEqual([
+        paranoid.id,
+        airbag.id,
+        alien.id,
+        "rec-4",
+        bonus.id,
+      ]);
     });
 
     it("adds a missing song to a playlist under the album's artist, not its own credit", async () => {
       mockCanAddToPlaylist = true;
-      // Signed in, so the clip has a URL and the sheet a song to add.
-      setBaseUrl("https://test.example");
-      setAuthToken("test-token");
       mockGetReleaseGroupTracks.mockImplementation(
         async (_mbid: string, release?: string) =>
           release === "rel-cx"
@@ -1348,6 +1972,15 @@ describe("AlbumDetailScreen", () => {
           artistMbid: "artist-mb",
         }),
       );
+    });
+
+    it("offers no switch without permission to edit album details", async () => {
+      mockHasPermission.mockImplementation(
+        (name) => name !== "editAlbumMetadata",
+      );
+      await previewCollectorsEdition();
+
+      expect(screen.queryByText("Use This Edition")).toBeNull();
     });
 
     it("switches the Library album to the previewed edition", async () => {

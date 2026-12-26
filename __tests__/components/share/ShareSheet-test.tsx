@@ -1,6 +1,10 @@
 jest.mock("@expo/ui", () => require("@/test-support/expo-ui"));
 
-let mockUser: { id: number } | null = { id: 1 };
+let mockUser: {
+  id: number;
+  role?: string;
+  permissions?: { shareFiles: boolean };
+} | null = null;
 jest.mock("@/contexts/auth-context", () => ({
   useAuth: () => ({ user: mockUser }),
 }));
@@ -25,20 +29,9 @@ jest.mock("@/components/library/CoverArtImage", () => ({
   CoverArtImage: () => null,
 }));
 
-jest.mock("@/components/settings/SettingsSwitch", () => {
-  const React = require("react");
-  const { Pressable } = require("react-native");
-  return {
-    SettingsSwitch: ({ value, onChange, accessibilityLabel, disabled }: any) =>
-      React.createElement(Pressable, {
-        accessibilityRole: "switch",
-        accessibilityLabel,
-        accessibilityState: { checked: value, disabled: !!disabled },
-        disabled,
-        onPress: () => onChange(!value),
-      }),
-  };
-});
+jest.mock("@/components/settings/SettingsSwitch", () =>
+  require("@/test-support/settings-switch"),
+);
 
 jest.mock("@/components/ui/MenuPicker", () => {
   const React = require("react");
@@ -97,7 +90,7 @@ let shareSpy: jest.SpyInstance;
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockUser = { id: 1 };
+  mockUser = { id: 1, role: "user", permissions: { shareFiles: true } };
   client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: Infinity },
@@ -206,6 +199,25 @@ it("says why files can't be shared, and still makes a details link", async () =>
 
   expect(mockCreate).toHaveBeenCalledWith(
     expect.objectContaining({ shareFiles: false }),
+  );
+  expect(Clipboard.setStringAsync).toHaveBeenCalledWith(URL);
+});
+
+it("leaves out Share My Files for an account Aurral won't let share files, and still makes a details link", async () => {
+  mockUser = { id: 1, role: "user", permissions: { shareFiles: false } };
+  mockCreate.mockResolvedValue({
+    url: URL,
+    shareFiles: false,
+    expiresAt: null,
+  });
+  await renderSheet();
+
+  expect(screen.queryByLabelText("Share My Files")).toBeNull();
+  await fireEvent.press(button("Copy Link"));
+
+  expect(mockAvailability).not.toHaveBeenCalled();
+  expect(mockCreate).toHaveBeenCalledWith(
+    expect.objectContaining({ shareFiles: false, allowDownload: false }),
   );
   expect(Clipboard.setStringAsync).toHaveBeenCalledWith(URL);
 });

@@ -1,12 +1,21 @@
 import { fetch } from "expo/fetch";
-import { buildAuthenticatedUrl, customHeadersFor } from "@/lib/api/client";
+import {
+  authenticatedClipUrl,
+  buildAuthenticatedUrl,
+  customHeadersFor,
+} from "@/lib/api/client";
+import { clipSearchPath } from "@/lib/api/previews";
 import { isRecord } from "@/lib/is-record";
-import { mapWithLimit } from "@/lib/map-with-limit";
 import type { TrackFavorite } from "@/lib/api/library";
 import type { RadioArtist, RadioSeed } from "@/lib/api/radio";
 import type { RepeatMode } from "@/lib/player/player";
+import { parseQueuePage } from "@/lib/player/queue-page";
 import type { RadioStation } from "@/lib/player/radio";
-import type { PlayerAlbumContext, PlayerTrack } from "@/lib/player/track-item";
+import type {
+  LibrarySongIds,
+  PlayerAlbumContext,
+  PlayerTrack,
+} from "@/lib/player/track-item";
 import { AppStorage } from "@/lib/storage";
 import { timeoutSignal } from "@/lib/timeout-signal";
 
@@ -38,6 +47,8 @@ export type SavedTrack = {
    * reads back as its favorite.
    */
   favorite?: TrackFavorite | null;
+  /** Only on a playlist song whose file is in the Library. */
+  librarySong?: LibrarySongIds;
   /** Written since the player opens the album page. */
   albumRef?: string | null;
   /** Written since the player shows the file's format and bitrate. */
@@ -59,9 +70,15 @@ export type SavedTrack = {
   queueId?: string;
 };
 
+/** A queued song. A preview has where its clip is, and no stream. */
+export type SavedQueueTrack = Omit<SavedTrack, "streamPath"> & {
+  streamPath: string | null;
+  clipPath?: string;
+};
+
 export type SavedQueue = {
   /** The queue in play order, shuffle included. */
-  items: SavedTrack[];
+  items: SavedQueueTrack[];
   /** The album's own order, so unshuffle still works after a restore. */
   originalIds: string[];
   /** The ids here are each entry's queueEntryId, which tells copies apart. */
@@ -162,17 +179,18 @@ export function upgradeStreamPath(path: string): string {
     : path;
 }
 
-function parseTrack(raw: unknown): SavedTrack | null {
+function parseTrack(raw: unknown): SavedQueueTrack | null {
   if (!isRecord(raw)) return null;
-  if (!isString(raw.id) || !isString(raw.streamPath)) return null;
+  if (!isString(raw.id)) return null;
+  const paths = parsePaths(raw);
+  if (!paths) return null;
   return {
     id: raw.id,
     title: isString(raw.title) ? raw.title : "",
     artist: isString(raw.artist) ? raw.artist : "",
     album: isString(raw.album) ? raw.album : "",
     artwork: isString(raw.artwork) ? raw.artwork : null,
-    // A restored queue is written back with the new path.
-    streamPath: upgradeStreamPath(raw.streamPath),
+    ...paths,
     coverPath: isString(raw.coverPath) ? raw.coverPath : null,
     trackMbid: isString(raw.trackMbid) ? raw.trackMbid : null,
     artistMbid: isString(raw.artistMbid) ? raw.artistMbid : null,
@@ -182,6 +200,7 @@ function parseTrack(raw: unknown): SavedTrack | null {
       (isString(raw.identityKey)
         ? { kind: "song", key: raw.identityKey }
         : null),
+    ...parseLibrarySong(raw.librarySong),
     albumRef: isString(raw.albumRef) ? raw.albumRef : null,
     audioFormat: isString(raw.audioFormat) ? raw.audioFormat : null,
     bitrateKbps:
@@ -199,10 +218,36 @@ function parseTrack(raw: unknown): SavedTrack | null {
   };
 }
 
+function parsePaths(
+  raw: Record<string, unknown>,
+): Pick<SavedQueueTrack, "streamPath" | "clipPath"> | null {
+  if (raw.isPreview === true) {
+    if (isString(raw.clipPath)) {
+      return { streamPath: null, clipPath: raw.clipPath };
+    }
+    // Saved by a version whose previews were a playlist job's stream.
+    return isString(raw.artist) && isString(raw.title)
+      ? { streamPath: null, clipPath: clipSearchPath(raw.artist, raw.title) }
+      : null;
+  }
+  // A restored queue is written back with the new path.
+  return isString(raw.streamPath)
+    ? { streamPath: upgradeStreamPath(raw.streamPath) }
+    : null;
+}
+
 function parseFavorite(raw: unknown): TrackFavorite | null {
   if (!isRecord(raw) || !isString(raw.key)) return null;
   const kind = TRACK_FAVORITE_KINDS.find((known) => known === raw.kind);
   return kind ? { kind, key: raw.key } : null;
+}
+
+function parseLibrarySong(raw: unknown): Pick<SavedTrack, "librarySong"> {
+  if (!isRecord(raw)) return {};
+  const { libraryAlbumId, libraryTrackId } = raw;
+  return isString(libraryAlbumId) && isString(libraryTrackId)
+    ? { librarySong: { libraryAlbumId, libraryTrackId } }
+    : {};
 }
 
 function parseAlbum(raw: unknown): PlayerAlbumContext | null {
@@ -215,25 +260,44 @@ function parseAlbum(raw: unknown): PlayerAlbumContext | null {
     albumMbid: isString(raw.albumMbid) ? raw.albumMbid : null,
     artistMbid: isString(raw.artistMbid) ? raw.artistMbid : null,
     albumRef: isString(raw.albumRef) ? raw.albumRef : null,
+    page: parseQueuePage(raw.page),
   };
 }
 
+/** Null for a song with no file, such as a preview. */
 export function toSavedTrack(
   item: Omit<PlayerTrack, "url">,
 ): SavedTrack | null {
   if (!item.streamPath) return null;
+  return { ...savedFields(item), streamPath: item.streamPath };
+}
+
+function toSavedQueueTrack(item: PlayerTrack): SavedQueueTrack | null {
+  return item.clipPath
+    ? { ...savedFields(item), streamPath: null, clipPath: item.clipPath }
+    : toSavedTrack(item);
+}
+
+/** The queue's tracks as they're saved, without any that couldn't come back. */
+export function savedQueueTracks(items: PlayerTrack[]): SavedQueueTrack[] {
+  return items.map(toSavedQueueTrack).filter(isPresent);
+}
+
+function savedFields(
+  item: Omit<PlayerTrack, "url">,
+): Omit<SavedTrack, "streamPath"> {
   return {
     id: item.id,
     title: item.title,
     artist: item.artist,
     album: item.album,
     artwork: item.artwork,
-    streamPath: item.streamPath,
     coverPath: item.coverPath,
     trackMbid: item.trackMbid,
     artistMbid: item.artistMbid,
     albumMbid: item.albumMbid,
     favorite: item.favorite,
+    ...(item.librarySong ? { librarySong: item.librarySong } : {}),
     albumRef: item.albumRef,
     audioFormat: item.audioFormat,
     bitrateKbps: item.bitrateKbps,
@@ -246,29 +310,21 @@ export function toSavedTrack(
   };
 }
 
-/**
- * The saved tracks that still play. A track drops when no URL can be built
- * for it, and when the server says the file is gone. A timeout or an
- * unreachable server keeps it: a cold start offline must not empty the queue.
- * A track saved on the phone plays from its file, so the server isn't asked.
- */
-export async function restorableTracks(
-  saved: SavedQueue,
-  isSavedOnPhone: (id: string) => boolean = () => false,
-  signal?: AbortSignal,
-): Promise<PlayerTrack[]> {
-  const items = saved.items.map(toPlayableTrack).filter(isPresent);
-  const streams = await mapWithLimit(items, PROBE_CONCURRENCY, (item) =>
-    isSavedOnPhone(item.id) || signal?.aborted
-      ? Promise.resolve(true)
-      : stillStreams(item.url, signal),
-  );
-  return items.filter((_, index) => streams[index]);
+/** The saved tracks as the player queues them, without any that has no URL. */
+export function restorableTracks(saved: SavedQueue): PlayerTrack[] {
+  return saved.items
+    .map(toPlayableTrack)
+    .filter(isPresent)
+    .map((item) => ({ ...item, restored: true }));
 }
 
 /** A saved track as the player queues it, with a URL for the current session. */
-export function toPlayableTrack(saved: SavedTrack): PlayerTrack | null {
-  const url = buildAuthenticatedUrl(saved.streamPath);
+export function toPlayableTrack(saved: SavedQueueTrack): PlayerTrack | null {
+  const url = saved.streamPath
+    ? buildAuthenticatedUrl(saved.streamPath)
+    : saved.clipPath
+      ? authenticatedClipUrl(saved.clipPath)
+      : null;
   if (!url) return null;
   return {
     id: saved.id,
@@ -279,9 +335,11 @@ export function toPlayableTrack(saved: SavedTrack): PlayerTrack | null {
     url,
     artwork: saved.artwork,
     streamPath: saved.streamPath,
+    ...(saved.clipPath ? { clipPath: saved.clipPath } : {}),
     coverPath: saved.coverPath ?? null,
     trackMbid: saved.trackMbid ?? null,
     favorite: saved.favorite ?? null,
+    ...(saved.librarySong ? { librarySong: saved.librarySong } : {}),
     isPreview: saved.isPreview,
     recordHistory: saved.recordHistory,
     autoplay: saved.autoplay,
@@ -295,22 +353,27 @@ export function toPlayableTrack(saved: SavedTrack): PlayerTrack | null {
   };
 }
 
-const PROBE_TIMEOUT_MS = 5_000;
-const PROBE_CONCURRENCY = 6;
+const ANSWER_TIMEOUT_MS = 5_000;
 
-async function stillStreams(
+/**
+ * What the server says about a stream: it plays, the file is gone, or no
+ * answer, as from a server that's slow or out of reach.
+ */
+export async function streamAnswer(
   url: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const timeout = timeoutSignal(PROBE_TIMEOUT_MS, signal);
+  signal: AbortSignal,
+): Promise<"plays" | "gone" | "none"> {
+  const timeout = timeoutSignal(ANSWER_TIMEOUT_MS, signal);
   try {
     const response = await fetch(url, {
       headers: { ...customHeadersFor(url), Range: "bytes=0-0" },
       signal: timeout.signal,
     });
-    return response.status !== 404 && response.status !== 410;
+    return response.status === 404 || response.status === 410
+      ? "gone"
+      : "plays";
   } catch {
-    return true;
+    return "none";
   } finally {
     timeout.clear();
   }

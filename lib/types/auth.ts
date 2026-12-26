@@ -13,8 +13,14 @@ export type User = {
     deleteTrack?: boolean;
     accessSettings?: boolean;
     accessPlaylists?: boolean;
+    accessFlows?: boolean;
+    editArtistMetadata?: boolean;
+    editAlbumMetadata?: boolean;
+    shareFiles?: boolean;
   };
 };
+
+export type Permission = keyof User["permissions"];
 
 export type HealthLiveResponse = {
   status: string;
@@ -39,24 +45,77 @@ export type ServerFeature =
   | "oidcAppRedirect"
   | "streamFlac"
   | "streamMp4"
-  // Reviewed, not adopted: pocket has no Friends, Blends, Community, playlist
-  // collaborator or device pairing screens, and no friends' Libraries.
+  | "fullPreviews"
   | "communityPlaylists"
+  | "nativePlaylists"
+  | "editorialCatalog"
+  | "discoveryPosition"
+  | "discoverSongRadio"
+  | "songBridge"
+  | "songBridgeLength"
+  | "showLocation"
+  | "userPermissions"
+  // Reviewed, not adopted: pocket has no Friends, Blends, playlist
+  // collaborator or device pairing screens, and no friends' Libraries.
   | "friends"
   | "playlistMembers"
   | "blends"
   | "localPeople"
   | "friendProfiles"
+  | "profileListening"
   | "friendBlends"
   | "pairing"
   | "friendLibraries"
   // Reviewed, not adopted: pocket's artist page asks for mode=core, which still
   // lists every release, and Activity works out its own cancel, retry and review.
   | "artistReleaseArchive"
+  | "artistArchivePageSize"
   | "activityActions"
   // Reviewed, not adopted: History retries one download at a time from its
   // actions sheet and has no Retry All.
   | "historyRetryAll"
+  // Reviewed, not adopted: Activity reads GET /requests/page, and shows no
+  // download percentage or way to stop a failed song's daily retries.
+  | "activityPanel"
+  | "activityQueue"
+  | "activityProgress"
+  | "trackRetries"
+  // Reviewed, not adopted: pocket has no smart playlists, Smart Organize or
+  // playlist descriptions, and doesn't show when a song joined a playlist.
+  | "smartPlaylists"
+  | "smartPlaylistValues"
+  | "smartPlaylistFacets"
+  | "smartOrganize"
+  | "playlistDetails"
+  | "playlistTrackAddedAt"
+  // Reviewed, not adopted: pocket runs a plugin's actions and shows their
+  // message, and shows its album groups, but none of its pages, sections,
+  // links, settings or search results.
+  | "pluginActionLinks"
+  | "pluginPages"
+  | "pluginPersonalSettings"
+  | "pluginSections"
+  | "pluginSearch"
+  | "pluginPlayerControl"
+  // Reviewed, not adopted: playback and discovery extras pocket doesn't offer.
+  | "trackDownloadPrepare"
+  | "smartRepeat"
+  | "queueResolution"
+  | "tasteProfile"
+  | "listenBrainzPicks"
+  | "musicbrainzSearchFallback"
+  | "artistAppearsOnTracks"
+  | "trackUsage"
+  // Reviewed, not adopted: offline saves fetch each song from its stream path,
+  // which serves the same original file, and pocket has no album ZIP download.
+  | "fileDownloads"
+  // Reviewed, not adopted: server settings and supporter perks, which stay on
+  // the web.
+  | "managedSlskdApiKey"
+  | "sharedHistoryServers"
+  | "logTriageKeys"
+  | "supporterKeys"
+  | "supporterLogo"
   // Reviewed, not adopted: only Aurral Desktop uses these.
   | "desktopApp"
   | "desktopHubSignIn"
@@ -92,6 +151,17 @@ export type HealthResponse = {
   api?: ApiContract;
   // Absent without a live session.
   user?: User;
+  /**
+   * Names the server while it has an aurral.dev address, the same at every
+   * address it answers on. Absent otherwise.
+   */
+  connectInstanceId?: string;
+};
+
+/** The keys pocket reads of `GET /connect`, which only an admin may read. */
+export type ConnectStatus = {
+  /** The server's own private IPv4 addresses, as `http://<ip>:<port>`. */
+  lanHints: string[];
 };
 
 export type LoginRequest = {

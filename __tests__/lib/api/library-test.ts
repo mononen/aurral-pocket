@@ -555,6 +555,8 @@ describe("getCanonicalLibraryPage", () => {
           title: "Wanted Track",
           albums: [{ albumId: 12, discNumber: 1, trackNumber: 5 }],
           files: [],
+          // MusicBrainz's length, which Aurral needs to find a whole preview.
+          metadata: { durationMs: 255386 },
           sources: ["lidarr"],
           available: false,
         },
@@ -580,7 +582,7 @@ describe("getCanonicalLibraryPage", () => {
         streamPath: null,
         streamFormat: null,
         bitrateKbps: null,
-        durationMs: null,
+        durationMs: 255386,
         sources: ["lidarr"],
         available: false,
         identityKey: "song:wanted",
@@ -1012,6 +1014,17 @@ describe("getCanonicalAlbum", () => {
       },
     });
     expect(album?.title).toBe("In Rainbows");
+  });
+
+  it("names the album's artist by MBID, which a re-search sends", async () => {
+    mockApi.get.mockResolvedValueOnce({
+      ...albumPage(1, false, [albumRow(12, "In Rainbows")]),
+      artists: [{ id: 7, name: "Radiohead", mbid: "mb-artist-7" }],
+    });
+
+    const album = await getCanonicalAlbum("12");
+
+    expect(album?.artistMbid).toBe("mb-artist-7");
   });
 });
 

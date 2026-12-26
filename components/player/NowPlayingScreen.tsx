@@ -1,4 +1,4 @@
-import { usePreventRemove, useRouter, type Href } from "expo-router";
+import { usePreventRemove, useRouter } from "expo-router";
 import {
   useCallback,
   useEffect,
@@ -53,17 +53,21 @@ import { OutputButton } from "@/components/player/OutputButton";
 import { PlayerArtwork } from "@/components/player/PlayerArtwork";
 import {
   ARTWORK_SHADOW,
-  PlayerColors,
   usePlayerColors,
 } from "@/components/player/player-colors";
 import { QueueList } from "@/components/player/QueueList";
 import { Scrubber } from "@/components/player/Scrubber";
+import { SleepTimerChip } from "@/components/player/SleepTimerChip";
+import { SleepTimerSheet } from "@/components/player/SleepTimerSheet";
+import { ADD_MINUTES } from "@/components/player/sleep-timer-types";
+import { sourceMenuAction } from "@/components/player/source-menu-action";
 import { TrackMenu } from "@/components/player/TrackMenu";
 import type {
   TrackMenuAction,
   TrackMenuActionId,
 } from "@/components/player/track-menu-types";
 import { MarqueeText } from "@/components/ui/MarqueeText";
+import { PreviewTag } from "@/components/ui/PreviewTag";
 import { SongMarks } from "@/components/library/SongMarks";
 import { useIsTrackCached } from "@/lib/offline/audio-cache";
 import { useIsOffline } from "@/lib/offline/network";
@@ -92,26 +96,36 @@ import {
   useToggleFavorite,
 } from "@/hooks/library/use-library-favorites";
 import { useSongSave } from "@/hooks/offline/use-song-save";
-import { useCoverTint } from "@/hooks/player/use-cover-color";
+import { usePlayingTint } from "@/hooks/player/use-playing-cover";
 import { useDragToClose } from "@/hooks/player/use-drag-to-close";
 import { useLibraryTrackDetails } from "@/hooks/player/use-library-track-details";
+import { useQueuePage } from "@/hooks/player/use-queue-page";
 import { useLyricsKeepAwake } from "@/hooks/player/use-lyrics-keep-awake";
+import {
+  useRunningSleepTimer,
+  useSleepChoices,
+} from "@/hooks/player/use-sleep-timer-menu";
 import { useSwipeToSkip } from "@/hooks/player/use-swipe-to-skip";
 import { useTrackLyrics } from "@/hooks/player/use-track-lyrics";
 import { usePluginActions } from "@/hooks/plugins/use-plugin-actions";
-import { useColorScheme } from "@/hooks/use-color-scheme";
+import { useSongPages } from "@/hooks/library/use-song-pages";
 import type { TrackFavorite } from "@/lib/api/library";
+import { inTab, type PageHref } from "@/lib/app-navigation";
 import {
+  addSleepMinutes,
   next,
   previous,
+  queuedTrack,
   setRepeatMode,
   setShuffle,
   togglePlayback,
+  turnOffSleepTimer,
   useCastDeviceName,
   useControlledDevice,
   useCurrentTrack,
   usePlaybackState,
   usePlayerModes,
+  useQueue,
   type RepeatMode,
 } from "@/lib/player/player";
 import {
@@ -119,6 +133,8 @@ import {
   queueEntryId,
   type PlayerTrack,
 } from "@/lib/player/track-item";
+import { songPageLinks } from "@/lib/song-links";
+import { TAB_GROUPS } from "@/lib/tab-bar";
 
 /** Each repeat tap steps to the next mode: queue, then track, then off. */
 const NEXT_REPEAT_MODE: Record<RepeatMode, RepeatMode> = {
@@ -137,7 +153,7 @@ const ART_MOVE_TIMING = {
   reduceMotion: ReduceMotion.System,
 };
 const SWAP_FADE = FadeIn.duration(200);
-/** The controls sit below the fade, on the plain background the brand green is made for. */
+/** The controls sit below the fade, on the plain background the accent is made for. */
 const TINT_FADE_STOPS = [0.3, 0.72] as const;
 const PLAY_SIZE = 56;
 const SKIP_SIZE = 40;
@@ -172,8 +188,8 @@ export function NowPlayingScreen() {
   const state = usePlaybackState();
   const modes = usePlayerModes();
   const { blend } = usePlaybackSettings();
-  const colors = PlayerColors[useColorScheme()];
-  const tint = useCoverTint(track);
+  const colors = usePlayerColors();
+  const { tint, fadesWithApp } = usePlayingTint();
   const [showQueue, setShowQueue] = useState(false);
   // Opening the queue turns lyrics off, so the two are never both open.
   const [lyricsOpen, setLyricsOpen] = useLyricsOpen();
@@ -289,18 +305,29 @@ export function NowPlayingScreen() {
 
   const isPlaying = state === "playing" || state === "buffering";
   useLyricsKeepAwake(!!track && showLyrics, isPlaying);
-  // Never the queue's artist: Play Next, Add to Queue and Autoplay bring in
-  // other artists' songs.
+  // Never the queue's: Play Next, Add to Queue and Autoplay bring in other
+  // artists' songs.
   const artistMbid = track?.artistMbid ?? null;
+  const pages = useSongPages(songPageLinks(track, null));
+  const albumHref = pages.album?.href ?? null;
+  const artistHref = pages.artist?.href ?? null;
+  // An Autoplay song comes after the queue's source, not from it.
+  const { album: queueSource } = useQueue();
+  const sourceAction =
+    queueSource?.page && !track?.autoplay
+      ? sourceMenuAction(queueSource.page)
+      : null;
+  const sourcePage = useQueuePage(sourceAction ? queueSource : null);
 
   // The player sits over the tabs, so it must go before a page can show. The
-  // paths name the library group — a bare /artist/[mbid] resolves into
+  // pages open in the Library tab: a bare /artist/[mbid] resolves into
   // (activity), the first group with the route. navigate, not push: repeated
   // taps must not stack duplicate pages. On Android, Settings can
   // sit between the player and the tabs, so it pops back down to the tabs.
   const leaveFor = useCallback(
-    (href: Href) =>
+    (page: PageHref) =>
       leave(() => {
+        const href = inTab(TAB_GROUPS.library, page);
         if (IS_ANDROID) {
           router.dismissTo(href);
           return;
@@ -310,32 +337,12 @@ export function NowPlayingScreen() {
       }),
     [leave, router],
   );
-
   const openArtist = useCallback(() => {
-    if (!artistMbid) return;
-    leaveFor({
-      pathname: "/(app)/(tabs)/(library)/artist/[mbid]",
-      // An artist outside the library opens the Browse page, which takes its
-      // title from the route.
-      params: { mbid: artistMbid, name: track?.artist ?? "" },
-    });
-  }, [artistMbid, track?.artist, leaveFor]);
-
-  // Only tracks with an album page: a playlist download has none.
+    if (artistHref) leaveFor(artistHref);
+  }, [artistHref, leaveFor]);
   const openAlbum = useCallback(() => {
-    if (!track?.albumRef) return;
-    leaveFor({
-      pathname: "/(app)/(tabs)/(library)/album/[ref]",
-      params: {
-        ref: track.albumRef,
-        title: track.album,
-        artistName: track.artist,
-        artistMbid: artistMbid ?? "",
-        albumMbid: track.albumMbid ?? "",
-        coverUrl: track.coverPath ?? "",
-      },
-    });
-  }, [track, artistMbid, leaveFor]);
+    if (albumHref) leaveFor(albumHref);
+  }, [albumHref, leaveFor]);
 
   const addToPlaylist = useAddToPlaylist();
   const addToLibrary = useAddTrackToLibrary();
@@ -365,12 +372,18 @@ export function NowPlayingScreen() {
   if (track && addToPlaylist.canAddToPlaylist && track.artist) {
     menuActions.push({ id: "playlist", title: "Add to Playlist" });
   }
-  if (track?.albumRef) {
-    menuActions.push({ id: "album", title: "Go to Album" });
+  if (pages.album) {
+    menuActions.push({
+      id: "album",
+      title: "Go to Album",
+      // Until the lookups say which page the album has.
+      disabled: !albumHref,
+    });
   }
-  if (artistMbid) {
+  if (artistHref) {
     menuActions.push({ id: "artist", title: "Go to Artist" });
   }
+  if (sourceAction && sourcePage) menuActions.push(sourceAction);
   const share = useShareSheet();
   // The link comes from the server.
   const offline = useIsOffline();
@@ -398,9 +411,17 @@ export function NowPlayingScreen() {
       ]
     : [];
 
+  const [showSleepSheet, setShowSleepSheet] = useState(false);
+  const allSleepChoices = useSleepChoices(() => setShowSleepSheet(true));
+  // Aurral can't stop another device for it, and a clip is over in seconds.
+  const sleepChoices =
+    track && !track.isClip && !controlled ? allSleepChoices : undefined;
+  const sleepTimer = useRunningSleepTimer(track);
+
   const onMenuAction = (id: TrackMenuActionId) => {
     if (!track) return;
-    if (songSave.run(id, track)) return;
+    // Saved as the file it is, not the conversion it may be playing as.
+    if (songSave.run(id, queuedTrack(track))) return;
     if (id === "delete") {
       if (deletableId) deleteTrack.confirmDelete(deletableId, track.title);
     } else if (id === "library") {
@@ -430,6 +451,8 @@ export function NowPlayingScreen() {
       openAlbum();
     } else if (id === "artist") {
       openArtist();
+    } else if (id === "source") {
+      if (sourcePage) leaveFor(sourcePage);
     } else if (id === "share") {
       if (shareTarget) share.open(shareTarget);
     }
@@ -463,7 +486,11 @@ export function NowPlayingScreen() {
         style={[styles.sheet, drag.sheetStyle]}
         onAccessibilityEscape={close}
       >
-        <CoverTintBackdrop tint={tint} fadeStops={TINT_FADE_STOPS} />
+        <CoverTintBackdrop
+          tint={tint}
+          fadeStops={TINT_FADE_STOPS}
+          animated={!fadesWithApp}
+        />
         <LayoutAnimationConfig skipEntering>
           <GestureDetector gesture={topPan}>
             <View
@@ -499,8 +526,8 @@ export function NowPlayingScreen() {
                   <TrackTitles
                     track={track}
                     align="start"
-                    onTitlePress={track.albumRef ? openAlbum : undefined}
-                    onArtistPress={artistMbid ? openArtist : undefined}
+                    onTitlePress={albumHref ? openAlbum : undefined}
+                    onArtistPress={artistHref ? openArtist : undefined}
                   />
                 </Animated.View>
               ) : (
@@ -525,8 +552,8 @@ export function NowPlayingScreen() {
                     <TrackTitles
                       track={track}
                       align="center"
-                      onTitlePress={track.albumRef ? openAlbum : undefined}
-                      onArtistPress={artistMbid ? openArtist : undefined}
+                      onTitlePress={albumHref ? openAlbum : undefined}
+                      onArtistPress={artistHref ? openArtist : undefined}
                     />
                   </Animated.View>
                   <View style={styles.artSpacer} />
@@ -540,7 +567,7 @@ export function NowPlayingScreen() {
               entering={SWAP_FADE}
               style={[styles.queue, sideMargins]}
             >
-              <QueueList />
+              <QueueList onOpenPage={leaveFor} />
             </Animated.View>
           )}
 
@@ -572,7 +599,11 @@ export function NowPlayingScreen() {
                   <View style={[styles.actionSlot, styles.actionSlotStart]}>
                     {favorite}
                   </View>
-                  {track?.conversionFailed ? (
+                  {track.isPreview ? (
+                    <View style={styles.fileQualityCentered}>
+                      <PreviewTag color={colors.subtle} />
+                    </View>
+                  ) : track.conversionFailed ? (
                     <Text
                       variant="caption"
                       numberOfLines={1}
@@ -580,10 +611,10 @@ export function NowPlayingScreen() {
                     >
                       Couldn’t transcode
                     </Text>
-                  ) : track?.converting ? (
+                  ) : track.converting ? (
                     // Its format isn't known until the converted file arrives.
                     <View
-                      style={styles.fileQualityPending}
+                      style={styles.fileQualityCentered}
                       accessible
                       accessibilityLabel="Transcoding"
                     >
@@ -614,15 +645,17 @@ export function NowPlayingScreen() {
                     </View>
                   )}
                   <View style={[styles.actionSlot, styles.actionSlotEnd]}>
-                    {menuActions.length +
-                      pluginActions.length +
-                      trailingActions.length >
-                      0 && (
+                    {(sleepChoices ||
+                      menuActions.length +
+                        pluginActions.length +
+                        trailingActions.length >
+                        0) && (
                       <TrackMenu
                         actions={menuActions}
                         onAction={onMenuAction}
                         pluginActions={pluginActions}
                         trailingActions={trailingActions}
+                        sleepChoices={sleepChoices}
                         triggerColor={colors.text}
                       />
                     )}
@@ -721,6 +754,22 @@ export function NowPlayingScreen() {
                     activeColor={colors.brand}
                   />
                   <View style={styles.toolbarSpacer} />
+                  {sleepTimer && (
+                    <SleepTimerChip
+                      label={sleepTimer.label}
+                      accessibilityLabel={sleepTimer.accessibilityLabel}
+                      heading={sleepTimer.heading}
+                      onAddTime={
+                        sleepTimer.canAddTime
+                          ? () => addSleepMinutes(ADD_MINUTES)
+                          : undefined
+                      }
+                      choices={allSleepChoices}
+                      onTurnOff={turnOffSleepTimer}
+                      color={colors.text}
+                      fill={colors.separator}
+                    />
+                  )}
                   <Pressable
                     onPress={() => {
                       setShowQueue(false);
@@ -800,6 +849,9 @@ export function NowPlayingScreen() {
         onClose={addToPlaylist.close}
       />
       <ShareSheet target={share.target} onClose={share.close} />
+      {showSleepSheet && (
+        <SleepTimerSheet onDismiss={() => setShowSleepSheet(false)} />
+      )}
     </GestureHandlerRootView>
   );
 }
@@ -1207,7 +1259,7 @@ const styles = StyleSheet.create({
   fileQualityText: {
     flexShrink: 1,
   },
-  fileQualityPending: {
+  fileQualityCentered: {
     flex: 1,
     alignItems: "center",
   },

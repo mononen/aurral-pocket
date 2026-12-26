@@ -27,11 +27,15 @@ export function usePlaylistPlayback(
   // The queue is built at the tap, not held in a memo: each URL carries the
   // session token, which can change while the page stays open.
   const start = useCallback(
-    async (
-      pickFirst: (items: PlayerTrack[]) => PlayerTrack | undefined,
-      // Left out, shuffle stays as it is, for a tapped song.
-      { shuffled }: { shuffled?: boolean } = {},
-    ) => {
+    async ({
+      startId,
+      shuffled,
+    }: {
+      /** The tapped song. Left out, shuffle picks one, or the first plays. */
+      startId?: string;
+      /** Left out, shuffle stays as it is, for a tapped song. */
+      shuffled?: boolean;
+    }) => {
       const items = jobs
         .map((job) =>
           jobToPlayerTrack(
@@ -44,7 +48,10 @@ export function usePlaylistPlayback(
       // Starting a track the queue doesn't hold would drop the old queue and
       // then fail. Offline, the queue holds only saved tracks, so the pick
       // comes from those.
-      const first = pickFirst(items.filter((item) => canPlayNow(item.id)));
+      const playable = items.filter((item) => canPlayNow(item.id));
+      const first = startId
+        ? playable.find((item) => item.id === startId)
+        : playable[shuffled ? Math.floor(Math.random() * playable.length) : 0];
       if (!first) {
         if (isOffline()) toastNotSaved();
         else notifyError("Cannot play this track");
@@ -79,20 +86,11 @@ export function usePlaylistPlayback(
   );
 
   const playFrom = useCallback(
-    (jobId: string) => start((items) => items.find((i) => i.id === jobId)),
+    (jobId: string) => start({ startId: jobId }),
     [start],
   );
-  const playAll = useCallback(
-    () => start((items) => items[0], { shuffled: false }),
-    [start],
-  );
-  const shuffle = useCallback(
-    () =>
-      start((items) => items[Math.floor(Math.random() * items.length)], {
-        shuffled: true,
-      }),
-    [start],
-  );
+  const playAll = useCallback(() => start({ shuffled: false }), [start]);
+  const shuffle = useCallback(() => start({ shuffled: true }), [start]);
 
   return {
     canPlay: jobs.some(isPlayableJob),

@@ -7,15 +7,21 @@ import { AlbumTrackRow } from "@/components/library/AlbumTrackRow";
 import { SongMarks, useSongMarks } from "@/components/library/SongMarks";
 import { SwipeToQueue } from "@/components/library/SwipeToQueue";
 import { TrackIndexSlot } from "@/components/library/TrackIndexSlot";
+import { PreviewTag } from "@/components/ui/PreviewTag";
 import type { QueuePlace } from "@/hooks/library/use-queue-actions";
+import { useNoPreview } from "@/hooks/player/use-no-preview";
 import { useTrackPlayback } from "@/hooks/player/use-track-playback";
 import type { Track } from "@/lib/types/library";
-import { useColors } from "@/hooks/use-colors";
 
 type TrackRowProps = {
   track: Track;
   /** The list's highest track number, which sets how wide the number's slot is. */
   highestNumber: number;
+  /**
+   * Shown in place of the track's own title and number, such as a plugin's
+   * album groups give. The player keeps the track's own.
+   */
+  display?: { title?: string; number?: string; numberWidth?: number };
   /** Under the title. */
   artist?: string;
   onPress?: () => void;
@@ -36,6 +42,7 @@ type TrackRowProps = {
 export const TrackRow = React.memo(function TrackRow({
   track,
   highestNumber,
+  display,
   artist,
   onPress,
   onLongPress,
@@ -46,9 +53,18 @@ export const TrackRow = React.memo(function TrackRow({
   popular = false,
   libraryRequest,
 }: TrackRowProps) {
-  const colors = useColors();
   const trackId = String(track.id);
-  const { isCurrent, isPlaying } = useTrackPlayback(trackId);
+  const { isCurrent, isPlaying, isLoading } = useTrackPlayback(trackId);
+  const isPreview = !track.streamPath;
+  const { noPreview, orExplain } = useNoPreview(
+    isPreview
+      ? {
+          artist: track.artistName || artist || "",
+          title: track.trackName,
+          durationMs: track.durationMs,
+        }
+      : null,
+  );
   const song = useMemo(
     () => ({
       favorite: track.identityKey
@@ -63,23 +79,20 @@ export const TrackRow = React.memo(function TrackRow({
   const hasMarks = marks.favorite || marks.saved;
 
   return (
-    <SwipeToQueue
-      rowKey={trackId}
-      // A track with no file has nothing to queue.
-      onQueue={track.streamPath ? onQueue : null}
-    >
+    <SwipeToQueue rowKey={trackId} onQueue={noPreview ? null : onQueue}>
       <AlbumTrackRow
         leading={
           <TrackIndexSlot
-            number={track.trackNumber}
+            number={display?.number ?? track.trackNumber}
             highestNumber={highestNumber}
+            numberWidth={display?.numberWidth}
             isCurrent={isCurrent}
             isPlaying={isPlaying}
+            isLoading={isPreview && isLoading}
           />
         }
-        title={track.trackName}
-        // Owned is the usual case, so only a missing file is marked.
-        titleStyle={track.hasFile ? undefined : { color: colors.subtle }}
+        title={display?.title ?? track.trackName}
+        titleAccessory={isPreview ? <PreviewTag /> : undefined}
         subtitle={artist}
         subtitleLeading={hasMarks ? <SongMarks {...marks} /> : undefined}
         popular={popular}
@@ -90,12 +103,12 @@ export const TrackRow = React.memo(function TrackRow({
           ) : null
         }
         onMenuPress={onMenuPress}
-        onPress={onPress}
+        onPress={onPress ? () => orExplain(onPress) : undefined}
         onLongPress={onLongPress}
         // Faded, not disabled: every tap reaches the screen, which explains why
         // the track can't play. Swallowing it here would make an unplayable
         // track look like a broken player.
-        dimmed={unavailable}
+        dimmed={noPreview || unavailable}
       />
     </SwipeToQueue>
   );

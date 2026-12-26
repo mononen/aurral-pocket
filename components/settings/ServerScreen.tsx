@@ -1,14 +1,15 @@
 import { useState } from "react";
-import { FieldGroup, Host, TextInput } from "@expo/ui";
+import { FieldGroup } from "@expo/ui";
 import {
   CERTIFICATE_NOTE,
   PICK_CERTIFICATE_LABEL,
   certificateExpiry,
 } from "@/components/auth/ClientCertificatePicker";
 import { SettingsActionMenu } from "@/components/settings/SettingsActionMenu";
+import { SettingsField } from "@/components/settings/SettingsField";
+import { SettingsForm } from "@/components/settings/SettingsForm";
 import {
   SettingsNote,
-  useFieldColors,
   useSettingsRow,
 } from "@/components/settings/SettingsRows";
 import { useAuth } from "@/contexts/auth-context";
@@ -18,6 +19,11 @@ import { useSaveClientCertificate } from "@/hooks/auth/use-save-client-certifica
 import { useSaveCustomHeaders } from "@/hooks/auth/use-save-custom-headers";
 import { ApiError } from "@/lib/api/client";
 import {
+  normalizeLocalAddress,
+  setCastLocalAddress,
+  useCastLocalAddress,
+} from "@/lib/cast-local-address";
+import {
   areClientCertificatesAvailable,
   pickClientCertificate,
   type ClientCertificate,
@@ -25,6 +31,8 @@ import {
 import { headerRowsSchema, newHeaderRow } from "@/lib/custom-headers";
 import { IS_ANDROID } from "@/constants/platform";
 import { confirmDestructive, notifyDone, notifyError } from "@/lib/feedback";
+import { castCanReachServer } from "@/lib/player/cast";
+import { usePlaybackSettings } from "@/lib/player/playback-settings";
 import { openTailscaleSignIn, useTailscaleStatus } from "@/lib/tailscale";
 import type { TailscaleState } from "@/modules/tailscale";
 
@@ -50,6 +58,11 @@ const TAILSCALE_STATES: Record<TailscaleState, string> = {
 const CERTIFICATE_CHANGE_NOTE =
   "The server has to answer with a change before it’s kept.";
 
+const LOCAL_ADDRESS_NOTE =
+  "Cast devices play from this address when it answers, so songs don’t go out to the internet and back, which can make a speaker skip. For a server you reach through aurral.dev or a reverse proxy.";
+
+const LOCAL_ADDRESS_PROBLEM = "Address must start with http:// or https://";
+
 const HEADERS_NOTE =
   "Sent with every request, for a reverse proxy in front of your server. The server has to answer with a change before it’s kept.";
 
@@ -59,60 +72,60 @@ export function ServerScreen() {
   const headersSections = useHeadersSections();
   const tailscaleSection = useTailscaleSection();
   const certificateSection = useCertificateSection();
+  const castSection = useCastSection();
   const libraryScan = useLibraryScan();
 
   return (
-    <Host style={{ flex: 1 }}>
-      <FieldGroup>
-        <FieldGroup.Section>
-          {row({ label: "URL", value: serverUrl })}
-        </FieldGroup.Section>
-        {tailscaleSection}
-        {certificateSection}
-        <FieldGroup.Section title="Library">
-          {row({
-            label: "Scan Library",
-            trailing: (
-              <SettingsActionMenu
-                triggerLabel={libraryScan.isScanning ? "Scanning…" : "Scan"}
-                accessibilityLabel="Scan Library"
-                disabled={libraryScan.isScanning}
-                actions={[
-                  {
-                    key: "quick",
-                    label: "Quick Scan",
-                    onPress: () =>
-                      libraryScan.scan(
-                        { mode: "quick" },
-                        {
-                          done: "Library scan complete",
-                          failed: "Couldn't scan the library",
-                        },
-                      ),
-                  },
-                  {
-                    key: "full",
-                    label: "Full Scan",
-                    onPress: () =>
-                      libraryScan.scan(
-                        { mode: "full" },
-                        {
-                          done: "Full scan complete",
-                          failed: "Couldn't scan the library",
-                        },
-                      ),
-                  },
-                ]}
-              />
-            ),
-          })}
-          <FieldGroup.SectionFooter>
-            <SettingsNote>{SCAN_NOTE}</SettingsNote>
-          </FieldGroup.SectionFooter>
-        </FieldGroup.Section>
-        {headersSections}
-      </FieldGroup>
-    </Host>
+    <SettingsForm>
+      <FieldGroup.Section>
+        {row({ label: "URL", value: serverUrl })}
+      </FieldGroup.Section>
+      {tailscaleSection}
+      {certificateSection}
+      <FieldGroup.Section title="Library">
+        {row({
+          label: "Scan Library",
+          trailing: (
+            <SettingsActionMenu
+              triggerLabel={libraryScan.isScanning ? "Scanning…" : "Scan"}
+              accessibilityLabel="Scan Library"
+              disabled={libraryScan.isScanning}
+              actions={[
+                {
+                  key: "quick",
+                  label: "Quick Scan",
+                  onPress: () =>
+                    libraryScan.scan(
+                      { mode: "quick" },
+                      {
+                        done: "Library scan complete",
+                        failed: "Couldn't scan the library",
+                      },
+                    ),
+                },
+                {
+                  key: "full",
+                  label: "Full Scan",
+                  onPress: () =>
+                    libraryScan.scan(
+                      { mode: "full" },
+                      {
+                        done: "Full scan complete",
+                        failed: "Couldn't scan the library",
+                      },
+                    ),
+                },
+              ]}
+            />
+          ),
+        })}
+        <FieldGroup.SectionFooter>
+          <SettingsNote>{SCAN_NOTE}</SettingsNote>
+        </FieldGroup.SectionFooter>
+      </FieldGroup.Section>
+      {castSection}
+      {headersSections}
+    </SettingsForm>
   );
 }
 
@@ -124,7 +137,6 @@ export function ServerScreen() {
  */
 function useTailscaleSection() {
   const row = useSettingsRow();
-  const fieldColors = useFieldColors();
   const { tailscale } = useAuth();
   const status = useTailscaleStatus();
   const rejoin = useRejoinTailnet();
@@ -195,12 +207,9 @@ function useTailscaleSection() {
       </FieldGroup.Section>
       {authKey !== null ? (
         <FieldGroup.Section key="tailscale-auth-key" title="New Auth Key">
-          <TextInput
-            {...fieldColors}
+          <SettingsField
             placeholder="Auth key"
             accessibilityLabel="Tailscale auth key"
-            autoCapitalize="none"
-            autoCorrect={false}
             autoComplete="off"
             autoFocus
             editable={!joining}
@@ -342,6 +351,78 @@ function useCertificateSection() {
 }
 
 /**
+ * The server's address on the home network, which Cast devices play from.
+ * Shown while Google Cast is on, for a server they reach themselves. Returns
+ * the section element itself, or null.
+ */
+function useCastSection() {
+  const row = useSettingsRow();
+  const { googleCast } = usePlaybackSettings();
+  const saved = useCastLocalAddress();
+  const [draft, setDraft] = useState<string | null>(null);
+  if (!googleCast || !castCanReachServer()) return null;
+
+  const address = draft === null ? null : normalizeLocalAddress(draft);
+  const problem =
+    draft !== null && draft.trim() && !address ? LOCAL_ADDRESS_PROBLEM : null;
+
+  const save = () => {
+    if (!address) return;
+    void setCastLocalAddress(address);
+    setDraft(null);
+    notifyDone("Local address saved");
+  };
+
+  const remove = () => {
+    void setCastLocalAddress("");
+    setDraft(null);
+    notifyDone("Local address removed");
+  };
+
+  return (
+    <FieldGroup.Section key="cast" title="Google Cast">
+      {draft === null
+        ? row({
+            label: "Local Address",
+            value: saved || "Not Set",
+            onPress: () => setDraft(saved),
+          })
+        : null}
+      {draft !== null ? (
+        <SettingsField
+          defaultValue={saved}
+          placeholder="http://192.168.1.20:3001"
+          accessibilityLabel="Local address"
+          keyboardType="url"
+          autoFocus
+          onChangeText={setDraft}
+          onSubmitEditing={save}
+        />
+      ) : null}
+      {draft !== null
+        ? row({
+            label: "Save Address",
+            action: true,
+            disabled: !address || address === saved,
+            onPress: save,
+          })
+        : null}
+      {draft !== null && saved
+        ? row({ label: "Remove Address", destructive: true, onPress: remove })
+        : null}
+      {draft !== null
+        ? row({ label: "Cancel", onPress: () => setDraft(null) })
+        : null}
+      <FieldGroup.SectionFooter>
+        <SettingsNote tone={problem ? "warning" : undefined}>
+          {problem ?? LOCAL_ADDRESS_NOTE}
+        </SettingsNote>
+      </FieldGroup.SectionFooter>
+    </FieldGroup.Section>
+  );
+}
+
+/**
  * Saved values stay hidden and a header is changed by removing it and adding
  * it again, so no field ever shows a secret. That also keeps the fields plain
  * text: iOS offers to save any secure SwiftUI field as a password.
@@ -351,7 +432,6 @@ function useCertificateSection() {
  */
 function useHeadersSections() {
   const row = useSettingsRow();
-  const fieldColors = useFieldColors();
   const { customHeaders } = useAuth();
   const saveHeaders = useSaveCustomHeaders();
   const [draft, setDraft] = useState<{ name: string; value: string } | null>(
@@ -452,24 +532,18 @@ function useHeadersSections() {
       ) : null}
       {draft ? (
         <FieldGroup.Section key="new-header" title="New Header">
-          <TextInput
-            {...fieldColors}
+          <SettingsField
             placeholder="Header name"
             accessibilityLabel="Header name"
-            autoCapitalize="none"
-            autoCorrect={false}
             autoFocus
             editable={!busy}
             onChangeText={(name) =>
               setDraft((current) => current && { ...current, name })
             }
           />
-          <TextInput
-            {...fieldColors}
+          <SettingsField
             placeholder="Value"
             accessibilityLabel="Header value"
-            autoCapitalize="none"
-            autoCorrect={false}
             autoComplete="off"
             editable={!busy}
             onChangeText={(value) =>

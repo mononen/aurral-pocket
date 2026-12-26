@@ -3,7 +3,8 @@ import { Pressable, StyleSheet, View } from "react-native";
 import { AppIcon } from "@/components/ui/AppIcon";
 import { Text } from "@/components/ui/Text";
 import { CoverArtImage } from "@/components/library/CoverArtImage";
-import { Fonts } from "@/constants/theme";
+import { TrackTitle } from "@/components/ui/TrackTitle";
+import { Fonts, UNPLAYABLE_OPACITY } from "@/constants/theme";
 import type { CoverArtType } from "@/lib/types/library";
 import { useColors } from "@/hooks/use-colors";
 
@@ -12,10 +13,10 @@ type MediaRowProps = {
   imageType?: CoverArtType;
   mbid?: string | null;
   title: string;
-  /** After the title, on its line, such as a Preview tag. */
-  titleAccessory?: React.ReactNode;
   /** Tints the title while the player is on this row. */
   active?: boolean;
+  /** Fades a song that can't play. */
+  dimmed?: boolean;
   subtitle?: string;
   /**
    * Before the subtitle, on its line, such as a song's ♥ and ↓. Given alone,
@@ -25,7 +26,8 @@ type MediaRowProps = {
   /** A second caption line under the subtitle. */
   detail?: string;
   trailing?: React.ReactNode;
-  onPress: () => void;
+  /** Omitted with onLongPress, the row is only shown: no button, no press. */
+  onPress?: () => void;
   onLongPress?: () => void;
   /** Loads the image from the server's artwork path. See CoverArtImage. */
   coverUrl?: string;
@@ -46,8 +48,8 @@ export const MediaRow = React.memo(function MediaRow({
   imageType,
   mbid,
   title,
-  titleAccessory,
   active = false,
+  dimmed = false,
   subtitle,
   subtitleLeading,
   detail,
@@ -64,17 +66,8 @@ export const MediaRow = React.memo(function MediaRow({
     imageType === "artist" ? ARTIST_THUMB_SIZE : ALBUM_THUMB_SIZE;
   const borderRadius = imageType === "artist" ? thumbSize / 2 : 6;
 
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={selected === undefined ? undefined : { selected }}
-      onPress={onPress}
-      onLongPress={onLongPress}
-      style={({ pressed }) => [
-        styles.container,
-        { borderBottomColor: colors.separator, opacity: pressed ? 0.7 : 1 },
-      ]}
-    >
+  const content = (
+    <>
       {image ??
         (imageType &&
           (mbid || coverUrl ? (
@@ -97,19 +90,7 @@ export const MediaRow = React.memo(function MediaRow({
           )))}
 
       <View style={styles.meta}>
-        <View style={styles.titleLine}>
-          <Text
-            variant="body"
-            numberOfLines={1}
-            style={[
-              styles.title,
-              { color: active ? colors.brandStrong : colors.text },
-            ]}
-          >
-            {title}
-          </Text>
-          {titleAccessory}
-        </View>
+        <TrackTitle title={title} isCurrent={active} style={styles.title} />
         {(!!subtitle || !!subtitleLeading) && (
           <View style={styles.subtitleLine}>
             {subtitleLeading}
@@ -138,15 +119,43 @@ export const MediaRow = React.memo(function MediaRow({
       {showChevron && (
         <AppIcon name="chevronForward" size={16} color={colors.subtle} />
       )}
+    </>
+  );
+
+  if (!onPress && !onLongPress) {
+    return (
+      <View style={[styles.container, { borderBottomColor: colors.separator }]}>
+        {content}
+      </View>
+    );
+  }
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={selected === undefined ? undefined : { selected }}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      style={({ pressed }) => [
+        styles.container,
+        { borderBottomColor: colors.separator },
+        dimmed ? { opacity: UNPLAYABLE_OPACITY } : null,
+        pressed ? { opacity: 0.7 } : null,
+      ]}
+    >
+      {content}
     </Pressable>
   );
 });
+
+/** The space a row leaves above and below its art. */
+export const MEDIA_ROW_PADDING = 10;
 
 const styles = StyleSheet.create({
   container: {
     flexDirection: "row",
     alignItems: "center",
-    paddingVertical: 10,
+    paddingVertical: MEDIA_ROW_PADDING,
     paddingHorizontal: 16,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 12,
@@ -155,14 +164,8 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 2,
   },
-  titleLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-  },
   title: {
     ...Fonts.medium,
-    flexShrink: 1,
   },
   subtitleLine: {
     flexDirection: "row",

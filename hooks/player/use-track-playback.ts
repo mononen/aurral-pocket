@@ -1,12 +1,14 @@
 import { useCurrentTrack, usePlaybackState } from "@/lib/player/player";
+import { isSongOf } from "@/lib/player/track-item";
 
-/**
- * Whether the player is on this track, and playing it. The engine addresses
- * tracks by string id, so `trackId` matches how the queue identifies them.
- */
+/** Whether the player is on this track, and playing or loading it. */
 export function useTrackPlayback(trackId: string) {
-  const currentId = useCurrentTrack()?.id ?? null;
+  const current = useCurrentTrack();
   const playbackState = usePlaybackState();
-  const isCurrent = currentId !== null && currentId === trackId;
-  return { isCurrent, isPlaying: isCurrent && playbackState === "playing" };
+  const isCurrent = isSongOf(current, trackId);
+  return {
+    isCurrent,
+    isPlaying: isCurrent && playbackState === "playing",
+    isLoading: isCurrent && playbackState === "buffering",
+  };
 }

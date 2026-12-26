@@ -54,16 +54,21 @@ jest.mock("expo-crypto", () => ({
 // The track menu is native SwiftUI or Compose, which can't render under Jest.
 // It stands in as a group labelled like its trigger, holding a plain button per
 // action that carries the action's title, then one per plugin action, then one
-// per trailing action.
+// per trailing action. A disabled action can't be picked, as in the real menu.
 jest.mock("@/components/player/TrackMenu", () => {
   /* eslint-disable @typescript-eslint/no-require-imports */
   const React = require("react");
   const { Pressable, Text, View } = require("react-native");
   /* eslint-enable @typescript-eslint/no-require-imports */
-  const button = (key: string, title: string, onPress: () => void) =>
+  const button = (
+    key: string,
+    title: string,
+    onPress: () => void,
+    disabled = false,
+  ) =>
     React.createElement(
       Pressable,
-      { key, accessibilityLabel: title, onPress },
+      { key, accessibilityLabel: title, disabled, onPress },
       React.createElement(Text, null, title),
     );
   return {
@@ -72,19 +77,67 @@ jest.mock("@/components/player/TrackMenu", () => {
       onAction,
       pluginActions = [],
       trailingActions = [],
+      sleepChoices = [],
     }: any) =>
       React.createElement(
         View,
         { accessibilityLabel: "More actions" },
         actions.map((action: any) =>
-          button(action.id, action.title, () => onAction(action.id)),
+          button(
+            action.id,
+            action.title,
+            () => onAction(action.id),
+            action.disabled,
+          ),
         ),
         pluginActions.map((action: any) =>
-          button(action.key, action.label, action.run),
+          button(action.key, action.label, action.run, action.running),
         ),
         trailingActions.map((action: any) =>
-          button(action.id, action.title, () => onAction(action.id)),
+          button(
+            action.id,
+            action.title,
+            () => onAction(action.id),
+            action.disabled,
+          ),
         ),
+        sleepChoices
+          .flat()
+          .map((choice: any) =>
+            button(choice.key, choice.label, choice.onPress),
+          ),
+      ),
+  };
+});
+
+// The running sleep timer's chip is a native menu as well: its label, its
+// heading and a button for each item but the times, which the ⋯ menu lists too.
+jest.mock("@/components/player/SleepTimerChip", () => {
+  /* eslint-disable @typescript-eslint/no-require-imports */
+  const React = require("react");
+  const { Pressable, Text, View } = require("react-native");
+  /* eslint-enable @typescript-eslint/no-require-imports */
+  const button = (title: string, onPress: () => void) =>
+    React.createElement(
+      Pressable,
+      { accessibilityLabel: title, onPress },
+      React.createElement(Text, null, title),
+    );
+  return {
+    SleepTimerChip: ({
+      label,
+      accessibilityLabel,
+      heading,
+      onAddTime,
+      onTurnOff,
+    }: any) =>
+      React.createElement(
+        View,
+        { accessibilityLabel },
+        React.createElement(Text, null, label),
+        React.createElement(Text, null, heading),
+        onAddTime && button("Add 5 Minutes", onAddTime),
+        button("Turn Off", onTurnOff),
       ),
   };
 });
@@ -299,6 +352,23 @@ jest.mock("@/components/artist/ArtistSongsFilter", () => {
 // marks an Android menu item on gets a value of its own for tests to find.
 jest.mock("@expo/material-symbols/check.xml", () => ({ uri: "check.xml" }));
 
+// The search field in a page or sheet is UIKit's or Compose's. It stands in as
+// a text input with the same placeholder.
+jest.mock("@/components/ui/SearchField", () => {
+  /* eslint-disable @typescript-eslint/no-require-imports */
+  const React = require("react");
+  const { TextInput } = require("react-native");
+  /* eslint-enable @typescript-eslint/no-require-imports */
+  return {
+    SearchField: ({ placeholder, onChangeText, onSubmit }: any) =>
+      React.createElement(TextInput, {
+        placeholder,
+        onChangeText,
+        onSubmitEditing: onSubmit,
+      }),
+  };
+});
+
 // The slider is SwiftUI or Compose as well. It stands in as a plain view
 // carrying its props, so fireEvent can drive "valueChange", "slidingStart" and
 // "slidingComplete" on it. NativeSlider-test unmocks it to drive the real one.
@@ -343,6 +413,13 @@ jest.mock("@/components/ui/NumberStepper", () => {
 jest.mock("@react-native-async-storage/async-storage", () =>
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   require("@react-native-async-storage/async-storage/jest/async-storage-mock"),
+);
+
+// keyboard-controller has no native module under Jest, and it throws at
+// import time. Install the mock the library ships.
+jest.mock("react-native-keyboard-controller", () =>
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  require("react-native-keyboard-controller/jest"),
 );
 
 // The native ShazamKit module isn't linked under Jest; default to "unavailable"

@@ -117,7 +117,7 @@ async function fetchStem(
       sessionType: "foreground",
     }).downloadAsync();
     if (!downloaded) throw new Error("Stem download stopped");
-    downloaded.move(file);
+    await downloaded.move(file);
   } catch (error) {
     if (partial.exists) partial.delete();
     throw error;

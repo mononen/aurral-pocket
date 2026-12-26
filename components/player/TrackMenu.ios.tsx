@@ -1,18 +1,20 @@
-import { Host } from "@expo/ui";
 import { Button, Divider, Image, Menu } from "@expo/ui/swift-ui";
 import {
   accessibilityLabel as accessibilityLabelModifier,
   contentShape,
   disabled,
   frame,
+  menuOrder,
   shapes,
 } from "@expo/ui/swift-ui/modifiers";
+import { SleepChoiceItems } from "@/components/player/SleepChoiceItems";
 import {
-  TRACK_MENU_ICONS,
   type TrackMenuAction,
   type TrackMenuActionId,
   type TrackMenuProps,
+  trackMenuIcon,
 } from "@/components/player/track-menu-types";
+import { ThemedHost } from "@/components/ui/ThemedHost";
 import { sfSymbol } from "@/constants/icons";
 
 export function TrackMenu({
@@ -20,12 +22,15 @@ export function TrackMenu({
   onAction,
   pluginActions = [],
   trailingActions = [],
+  sleepChoices,
   triggerColor,
 }: TrackMenuProps) {
+  const trackItemCount =
+    actions.length + pluginActions.length + trailingActions.length;
   return (
     // Without this, a Host in a row under the translucent header applies the
     // screen's safe area and draws its trigger below the row.
-    <Host matchContents ignoreSafeArea="all">
+    <ThemedHost matchContents>
       <Menu
         label={
           <Image
@@ -54,8 +59,19 @@ export function TrackMenu({
         ))}
         {pluginActions.length > 0 && trailingActions.length > 0 && <Divider />}
         {trailingActions.map((action) => actionButton(action, onAction))}
+        {sleepChoices && trackItemCount > 0 && <Divider />}
+        {sleepChoices && (
+          <Menu
+            label="Sleep Timer"
+            systemImage={sfSymbol("sleep")}
+            // Opening upward would turn the times upside down.
+            modifiers={[menuOrder("fixed")]}
+          >
+            <SleepChoiceItems choices={sleepChoices} />
+          </Menu>
+        )}
       </Menu>
-    </Host>
+    </ThemedHost>
   );
 }
 
@@ -67,7 +83,7 @@ function actionButton(
     <Button
       key={action.id}
       label={action.title}
-      systemImage={sfSymbol(TRACK_MENU_ICONS[action.id])}
+      systemImage={sfSymbol(trackMenuIcon(action))}
       role={action.destructive ? "destructive" : undefined}
       modifiers={action.disabled ? [disabled(true)] : undefined}
       onPress={() => onAction(action.id)}

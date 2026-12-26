@@ -238,26 +238,17 @@ jest.mock("@/lib/api/radio", () => ({
   getLibraryRadio: (...args: unknown[]) => mockGetLibraryRadio(...args),
 }));
 
-// The switch is SwiftUI or Compose; it stands in as a pressable switch.
-jest.mock("@/components/settings/SettingsSwitch", () => {
-  const React = require("react");
-  const { Pressable } = require("react-native");
-  return {
-    SettingsSwitch: ({ value, onChange, accessibilityLabel }: any) =>
-      React.createElement(Pressable, {
-        accessibilityRole: "switch",
-        accessibilityLabel,
-        accessibilityState: { checked: value },
-        onPress: () => onChange(!value),
-      }),
-  };
-});
+jest.mock("@/components/settings/SettingsSwitch", () =>
+  require("@/test-support/settings-switch"),
+);
 
 jest.mock("@/lib/api/library", () => ({
   ...jest.requireActual("@/lib/api/library"),
   deleteLibraryTrack: jest.fn(),
   getCanonicalAlbumTracks: jest.fn(),
   getLibraryFavorites: jest.fn(),
+  getReleaseGroup: jest.fn(),
+  lookupLibraryAlbums: jest.fn(),
   requestTrackDownload: jest.fn(),
   updateLibraryFavorites: jest.fn(),
 }));
@@ -288,11 +279,15 @@ import {
   deleteLibraryTrack,
   getCanonicalAlbumTracks,
   getLibraryFavorites,
+  getReleaseGroup,
+  lookupLibraryAlbums,
   requestTrackDownload,
   updateLibraryFavorites,
 } from "@/lib/api/library";
+import { LIBRARY_SHUFFLE } from "@/hooks/library/use-play-library-songs";
 import { getLyrics } from "@/lib/api/lyrics";
 import { getPluginActions, runPluginAction } from "@/lib/api/plugins";
+import { chartContext, editorialContext } from "@/lib/discover/editorial-queue";
 import {
   addItemsToQueue,
   addToQueue,
@@ -311,15 +306,23 @@ import {
   setPlaybackSettings,
 } from "@/lib/player/playback-settings";
 import {
+  artistPlayerContext,
+  collectionPlayerContext,
   queueTrackToPlayerTrack,
+  type PlayerAlbumContext,
   type PlayerTrack,
 } from "@/lib/player/track-item";
 import type { FlowJob } from "@/lib/types/flow";
-import type { LibraryQueueTrack, Track } from "@/lib/types/library";
+import type {
+  LibraryQueueTrack,
+  ReleaseGroupDetails,
+  Track,
+} from "@/lib/types/library";
 import { flowKeys } from "@/lib/query-keys";
 import * as Burnt from "burnt";
 import {
   forgetSavedLibrary,
+  saveAlbum,
   setSavedLibraryUser,
 } from "@/lib/offline/saved-library";
 import { forgetAudioCache } from "@/lib/offline/audio-cache";
@@ -345,6 +348,8 @@ const mockDeleteLibraryTrack = deleteLibraryTrack as jest.Mock;
 const mockGetLyrics = getLyrics as jest.Mock;
 const mockGetPluginActions = getPluginActions as jest.Mock;
 const mockRunPluginAction = runPluginAction as jest.Mock;
+const mockLookupAlbums = lookupLibraryAlbums as jest.Mock;
+const mockReleaseGroup = getReleaseGroup as jest.Mock;
 
 function track(id: string, name: string): Track {
   return {
@@ -387,6 +392,7 @@ let engine: {
   trackChange: Parameters<typeof manager.subscribeToTrackChange>[0];
   progress: Parameters<typeof manager.subscribeToPlaybackProgressChange>[0];
   stateChange: Parameters<typeof manager.subscribeToPlaybackState>[0];
+  sleepTimerEnd: Parameters<typeof player.onSleepTimerEnd>[0];
 };
 
 /** The player's Cast listener, kept from before clearAllMocks. */
@@ -398,6 +404,7 @@ beforeAll(() => {
     trackChange: manager.subscribeToTrackChange.mock.calls[0][0],
     progress: manager.subscribeToPlaybackProgressChange.mock.calls[0][0],
     stateChange: manager.subscribeToPlaybackState.mock.calls[0][0],
+    sleepTimerEnd: player.onSleepTimerEnd.mock.calls[0][0],
   };
   castListener = jest.mocked(Cast).onCastStateChange.mock.calls[0][0];
 });
@@ -414,7 +421,9 @@ beforeEach(() => {
   mockGetCanonicalAlbumTracks.mockResolvedValue([]);
   mockUpdateLibraryFavorites.mockResolvedValue({ changedIds: [] });
   mockGetLyrics.mockResolvedValue(null);
-  mockGetPluginActions.mockResolvedValue([]);
+  mockGetPluginActions.mockResolvedValue({ actions: [], albumGroups: false });
+  mockLookupAlbums.mockResolvedValue({});
+  mockReleaseGroup.mockRejectedValue(new Error("Metadata unavailable"));
 });
 
 // Songs added to the queue would stay for the next test's album.
@@ -466,6 +475,15 @@ const alison: PlayerTrack = {
   favorite: { kind: "flow-song", key: "flow-1:job-1" },
 };
 
+const WEEKLY_FLOW = {
+  albumTitle: "Weekly Flow",
+  artistName: "",
+  coverPath: null,
+  artworkUrl: null,
+  albumMbid: null,
+  artistMbid: null,
+};
+
 /** `job` is the flow page's copy of the track. */
 async function renderPlayingAlison(job?: Partial<FlowJob>) {
   const utils = await renderScreen();
@@ -488,16 +506,7 @@ async function renderPlayingAlison(job?: Partial<FlowJob>) {
   }
   // A new copy, as a flow page builds the track at each tap, so the screen
   // reads the page's job when the playing track changes.
-  await act(() =>
-    playQueueFrom([{ ...alison }], alison.id, {
-      albumTitle: "Weekly Flow",
-      artistName: "",
-      coverPath: null,
-      artworkUrl: null,
-      albumMbid: null,
-      artistMbid: null,
-    }),
-  );
+  await act(() => playQueueFrom([{ ...alison }], alison.id, WEEKLY_FLOW));
   return utils;
 }
 
@@ -646,6 +655,25 @@ describe("NowPlayingScreen", () => {
     expect(getByLabelText("FLAC, 1042 kilobits per second")).toBeTruthy();
   });
 
+  it("shows the Preview tag where a file's quality goes", async () => {
+    const { getByText, queryByText } = await renderScreen();
+    const preview: PlayerTrack = {
+      ...alison,
+      url: "",
+      streamPath: null,
+      clipPath: "/api/deezer/preview/1.mp3",
+      favorite: null,
+      isPreview: true,
+    };
+
+    await act(() => playQueueFrom([preview], preview.id, WEEKLY_FLOW));
+    expect(getByText("Preview")).toBeTruthy();
+
+    await act(() => playAlbumFromTrack(albumTracks, albumTracks[0], album));
+    expect(queryByText("Preview")).toBeNull();
+    expect(getByText("FLAC · 1042 kbps")).toBeTruthy();
+  });
+
   it("names the cache before the format of a song fetched ahead", async () => {
     try {
       const { findByText, queryByText } = await renderPlaying();
@@ -771,7 +799,10 @@ describe("NowPlayingScreen", () => {
       label: "Note these tracks",
       target: "track",
     };
-    mockGetPluginActions.mockResolvedValue([noteTracks]);
+    mockGetPluginActions.mockResolvedValue({
+      actions: [noteTracks],
+      albumGroups: false,
+    });
     mockRunPluginAction.mockResolvedValue("Noted");
     const airbag = {
       ...track("76", "Airbag"),
@@ -1183,6 +1214,46 @@ describe("NowPlayingScreen", () => {
     }
   });
 
+  it("saves the playing track as its own file while it plays as a conversion", async () => {
+    setSavedLibraryUser(1);
+    const flac = {
+      ...track("1", "Airbag"),
+      streamPath: "/library/stream/12/1",
+    };
+    try {
+      const { getByLabelText, findByText } = await renderScreen();
+      await act(async () =>
+        setPlaybackSettings({
+          transcoding: {
+            ...DEFAULT_PLAYBACK_SETTINGS.transcoding,
+            wifi: { format: "aac", kbps: 192, losslessOnly: false },
+          },
+        }),
+      );
+      await act(() => playAlbumFromTrack([flac], flac, album));
+      expect(await findByText("AAC · 192 kbps")).toBeTruthy();
+      const earlier = downloads.length;
+
+      await act(async () => {
+        fireEvent.press(getByLabelText("Save Offline"));
+        for (let i = 0; i < 5; i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      });
+
+      const saves = downloads
+        .slice(earlier)
+        .filter((download) => download.destination.includes("/saved-offline/"));
+      expect(saves.map((download) => download.destination)).toEqual([
+        expect.stringMatching(/\/saved-offline\/1\.flac$/),
+      ]);
+    } finally {
+      await act(async () => setPlaybackSettings(DEFAULT_PLAYBACK_SETTINGS));
+      await forgetSavedLibrary();
+      setSavedLibraryUser(null);
+    }
+  });
+
   it("offline, shows an unsaved up-next track as unavailable and stays put on a tap", async () => {
     const { getByLabelText } = await renderPlaying();
     mockOffline = true;
@@ -1235,6 +1306,390 @@ describe("NowPlayingScreen", () => {
 
     await fireEvent.press(getByLabelText("Pause"));
     expect(player.pause).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("NowPlayingScreen Next from", () => {
+  const inLibrary = (path: string) => `/(app)/(tabs)/(library)${path}`;
+  const second = { ...alison, id: "job-2", title: "Souvlaki Space Station" };
+
+  async function openQueue(context: PlayerAlbumContext) {
+    const utils = await renderScreen();
+    await act(() => playQueueFrom([{ ...alison }, second], "job-1", context));
+    await fireEvent.press(utils.getByLabelText("Queue"));
+    return utils;
+  }
+
+  afterEach(() => {
+    mockOffline = false;
+  });
+
+  it.each([
+    [
+      "flow",
+      collectionPlayerContext({ kind: "flow", id: "f1", name: "Weekly" }),
+      { pathname: inLibrary("/flow/[id]"), params: { id: "f1" } },
+    ],
+    [
+      "playlist",
+      collectionPlayerContext({ kind: "shared", id: "p1", name: "Gym" }),
+      { pathname: inLibrary("/playlist/[id]"), params: { id: "p1" } },
+    ],
+    [
+      "artist",
+      artistPlayerContext("Slowdive", "slowdive-mb"),
+      {
+        pathname: inLibrary("/artist/[mbid]"),
+        params: { mbid: "slowdive-mb", name: "Slowdive" },
+      },
+    ],
+    [
+      "Discover playlist",
+      editorialContext({
+        provider: "discovery",
+        id: "genre-rock",
+        name: "Rock For You",
+      }),
+      {
+        pathname: inLibrary("/editorial/[provider]/[id]"),
+        params: {
+          provider: "discovery",
+          id: "genre-rock",
+          name: "Rock For You",
+        },
+      },
+    ],
+    [
+      "chart",
+      chartContext("132", "Top Pop"),
+      { pathname: inLibrary("/trending/[chart]"), params: { chart: "132" } },
+    ],
+    [
+      "shuffled Library",
+      LIBRARY_SHUFFLE,
+      { pathname: inLibrary(""), params: {} },
+    ],
+    [
+      "Library album",
+      album,
+      {
+        pathname: inLibrary("/album/[ref]"),
+        params: expect.objectContaining({
+          ref: "canonical-album-1",
+          title: "Kid A",
+        }),
+      },
+    ],
+  ])("opens the %s the queue came from", async (_case, context, href) => {
+    const { getByRole } = await openQueue(context);
+
+    await fireEvent.press(
+      getByRole("button", { name: `Next from ${context.albumTitle}, 1 song` }),
+    );
+
+    expectLeftFor(href);
+  });
+
+  it("opens it from the heading under songs added to the queue", async () => {
+    const context = collectionPlayerContext({
+      kind: "flow",
+      id: "f1",
+      name: "Weekly",
+    });
+    const { getByRole, getByLabelText } = await openQueue(context);
+    await act(() => addItemsToQueue([{ ...second, id: "job-3" }], context));
+    expect(getByLabelText("Your Queue, 1 song")).toBeTruthy();
+
+    await fireEvent.press(
+      getByRole("button", { name: "Next from Weekly, 1 song" }),
+    );
+
+    expectLeftFor({
+      pathname: inLibrary("/flow/[id]"),
+      params: { id: "f1" },
+    });
+  });
+
+  it("is plain text for a queue with no page", async () => {
+    const { getByLabelText, queryByRole } = await openQueue(WEEKLY_FLOW);
+
+    expect(getByLabelText("Next from Weekly Flow, 1 song")).toBeTruthy();
+    expect(queryByRole("button", { name: /^Next from/ })).toBeNull();
+  });
+
+  it("is plain text offline for a playlist that isn't on the phone", async () => {
+    const { getByLabelText, queryByRole } = await openQueue(
+      collectionPlayerContext({ kind: "shared", id: "p1", name: "Gym" }),
+    );
+    mockOffline = true;
+    // Closed and opened again, which reads the connection afresh.
+    await fireEvent.press(getByLabelText("Queue"));
+    await fireEvent.press(getByLabelText("Queue"));
+
+    expect(getByLabelText("Next from Gym, 1 song")).toBeTruthy();
+    expect(queryByRole("button", { name: /^Next from/ })).toBeNull();
+  });
+});
+
+describe("NowPlayingScreen Go to the queue's source", () => {
+  const inLibrary = (path: string) => `/(app)/(tabs)/(library)${path}`;
+  const GYM = collectionPlayerContext({
+    kind: "shared",
+    id: "p1",
+    name: "Gym",
+  });
+
+  async function renderFrom(
+    context: PlayerAlbumContext,
+    song: PlayerTrack = alison,
+  ) {
+    const utils = await renderScreen();
+    await act(() => playQueueFrom([{ ...song }], song.id, context));
+    return utils;
+  }
+
+  afterEach(() => {
+    mockOffline = false;
+  });
+
+  it.each([
+    [
+      "Go to Playlist",
+      GYM,
+      { pathname: inLibrary("/playlist/[id]"), params: { id: "p1" } },
+    ],
+    [
+      "Go to Playlist",
+      editorialContext({ provider: "mix", id: "daily-1", name: "Daily Mix 1" }),
+      {
+        pathname: inLibrary("/editorial/[provider]/[id]"),
+        params: { provider: "mix", id: "daily-1", name: "Daily Mix 1" },
+      },
+    ],
+    [
+      "Go to Flow",
+      collectionPlayerContext({ kind: "flow", id: "f1", name: "Weekly" }),
+      { pathname: inLibrary("/flow/[id]"), params: { id: "f1" } },
+    ],
+    [
+      "Go to Chart",
+      chartContext("132", "Top Pop"),
+      { pathname: inLibrary("/trending/[chart]"), params: { chart: "132" } },
+    ],
+    ["Go to Library", LIBRARY_SHUFFLE, { pathname: inLibrary(""), params: {} }],
+  ])("%s opens where the queue came from", async (title, context, href) => {
+    const { getByLabelText } = await renderFrom(context);
+
+    await fireEvent.press(getByLabelText(title));
+
+    expectLeftFor(href);
+  });
+
+  // Each would sit beside the song's own Go to Album and Go to Artist.
+  it.each([
+    ["an album", album],
+    ["an artist", artistPlayerContext("Slowdive", "slowdive-mb")],
+  ])("adds nothing for %s", async (_case, context) => {
+    const { getAllByText } = await renderFrom(context);
+
+    const titles = getAllByText(/^Go to /).map((item) => item.props.children);
+    expect(new Set(titles).size).toBe(titles.length);
+    for (const title of titles) {
+      expect(["Go to Album", "Go to Artist"]).toContain(title);
+    }
+  });
+
+  it("leaves it out for a song Autoplay added", async () => {
+    const { queryByLabelText } = await renderFrom(GYM, {
+      ...alison,
+      autoplay: true,
+    });
+
+    expect(queryByLabelText("More actions")).toBeTruthy();
+    expect(queryByLabelText("Go to Playlist")).toBeNull();
+  });
+
+  it("leaves it out offline for a playlist that isn't on the phone", async () => {
+    const { getByLabelText, queryByLabelText } = await renderFrom(GYM);
+    expect(getByLabelText("Go to Playlist")).toBeTruthy();
+    mockOffline = true;
+    // Any render reads the connection afresh.
+    await fireEvent.press(getByLabelText("Queue"));
+
+    expect(getByLabelText("More actions")).toBeTruthy();
+    expect(queryByLabelText("Go to Playlist")).toBeNull();
+  });
+});
+
+describe("NowPlayingScreen Go to Album", () => {
+  // A flow's or playlist's song names its album only by release group.
+  const souvlakiSong: PlayerTrack = { ...alison, albumMbid: "rg-souvlaki" };
+  const SOUVLAKI: ReleaseGroupDetails = {
+    id: "rg-souvlaki",
+    title: "Souvlaki",
+    "primary-type": "Album",
+    "secondary-types": [],
+    "first-release-date": "1993-05-17",
+    "artist-credit": [
+      { name: "Slowdive", artist: { id: "slowdive-mb", name: "Slowdive" } },
+    ],
+  };
+  const IN_LIBRARY = {
+    "rg-souvlaki": {
+      libraryAlbumId: "31",
+      libraryArtistId: "9",
+      status: "available",
+      ownedTrackMbids: [],
+    },
+  };
+
+  /** Holds the album lookup until the test answers it. */
+  async function renderPlayingSouvlaki() {
+    let answerLookup: (value: object) => void = () => {};
+    mockLookupAlbums.mockReturnValue(
+      new Promise((resolve) => {
+        answerLookup = resolve;
+      }),
+    );
+    mockReleaseGroup.mockResolvedValue(SOUVLAKI);
+    const utils = await renderScreen();
+    await act(() =>
+      playQueueFrom([{ ...souvlakiSong }], souvlakiSong.id, WEEKLY_FLOW),
+    );
+    return {
+      ...utils,
+      answerLookup: (value: object) => act(async () => answerLookup(value)),
+    };
+  }
+
+  it.each([
+    {
+      when: "the Library has it",
+      lookup: IN_LIBRARY,
+      href: {
+        pathname: "/(app)/(tabs)/(library)/album/[ref]",
+        params: expect.objectContaining({
+          ref: "31",
+          albumMbid: "rg-souvlaki",
+          title: "Souvlaki",
+        }),
+      },
+    },
+    {
+      when: "the Library doesn't",
+      lookup: {},
+      href: {
+        pathname: "/(app)/(tabs)/(library)/release/[mbid]",
+        params: expect.objectContaining({
+          mbid: "rg-souvlaki",
+          title: "Souvlaki",
+          artistName: "Slowdive",
+        }),
+      },
+    },
+  ])(
+    "opens a playlist song's album when $when, under the player, once the lookups answer",
+    async ({ lookup, href }) => {
+      const { getByLabelText, answerLookup } = await renderPlayingSouvlaki();
+
+      expect(getByLabelText("Go to Album")).toBeDisabled();
+      expect(mockLookupAlbums).toHaveBeenCalledWith(["rg-souvlaki"]);
+      await answerLookup(lookup);
+      await fireEvent.press(getByLabelText("Go to Album"));
+
+      expectLeftFor(href);
+    },
+  );
+
+  it("opens a playlist song's album from its title once the lookups answer", async () => {
+    const { getByLabelText, queryByLabelText, answerLookup } =
+      await renderPlayingSouvlaki();
+
+    expect(queryByLabelText("View album Souvlaki")).toBeNull();
+    await answerLookup(IN_LIBRARY);
+    await fireEvent.press(getByLabelText("View album Souvlaki"));
+
+    expectLeftFor({
+      pathname: "/(app)/(tabs)/(library)/album/[ref]",
+      params: expect.objectContaining({ ref: "31" }),
+    });
+  });
+
+  describe("offline", () => {
+    const KID_A_ROUTE = {
+      title: "Kid A",
+      artistName: "Radiohead",
+      artistMbid: "artist-mb-1",
+      albumMbid: "album-mb-1",
+      coverUrl: "",
+      libraryAlbumId: "canonical-album-1",
+      artistId: "",
+    };
+
+    beforeEach(() => setSavedLibraryUser(1));
+
+    // The screen is still up, and follows the saves as they go.
+    afterEach(async () => {
+      mockOffline = false;
+      await act(async () => {
+        await forgetSavedLibrary();
+        await setSavedLibraryUser(null);
+      });
+    });
+
+    async function saveKidA() {
+      await act(async () => {
+        saveAlbum({
+          ref: "canonical-album-1",
+          route: KID_A_ROUTE,
+          tracks: albumTracks,
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+      });
+      // Android saves one file at a time, so each lands before the next.
+      await act(async () => {
+        while (downloads.length > 0) {
+          downloads.shift()!.finish(1_000);
+          for (let i = 0; i < 10; i++) {
+            await new Promise((resolve) => setImmediate(resolve));
+          }
+        }
+      });
+    }
+
+    it("opens the album saved on the phone in the Library tab", async () => {
+      await saveKidA();
+      mockOffline = true;
+      const { getByLabelText } = await renderPlaying();
+
+      await fireEvent.press(getByLabelText("Go to Album"));
+
+      expectLeftFor({
+        pathname: "/(app)/(tabs)/(library)/album/[ref]",
+        params: { ref: "canonical-album-1", ...KID_A_ROUTE },
+      });
+    });
+
+    it("opens the artist's saved music in the Library tab", async () => {
+      await saveKidA();
+      mockOffline = true;
+      const { getByLabelText } = await renderPlaying();
+
+      await fireEvent.press(getByLabelText("Go to Artist"));
+
+      expectLeftFor({
+        pathname: "/(app)/(tabs)/(library)/artist/[mbid]",
+        params: { mbid: "artist-mb-1", name: "Radiohead" },
+      });
+    });
+
+    it("offers no artist with nothing of theirs saved", async () => {
+      mockOffline = true;
+      const { queryByLabelText } = await renderPlaying();
+
+      expect(queryByLabelText("Go to Artist")).toBeNull();
+      expect(queryByLabelText("View artist Radiohead")).toBeNull();
+    });
   });
 });
 
@@ -2004,6 +2459,14 @@ describe("NowPlayingScreen controlling another player", () => {
     });
   });
 
+  it("offers no sleep timer, which can't stop another device", async () => {
+    const screen = await renderScreen();
+    await control();
+
+    expect(await screen.findByText("Roads")).toBeTruthy();
+    expect(screen.queryByLabelText("End of Song")).toBeNull();
+  });
+
   it("offers to bring the music here or to stop controlling, but no Cast", async () => {
     mockOutput = { kind: "phone", name: "iPhone" };
     mockConnect = { devices: [webPlayer(), mac()], busyId: null };
@@ -2412,5 +2875,79 @@ describe("NowPlayingScreen Library details", () => {
     expect(await findByLabelText("Add Roads to favorites")).toBeTruthy();
     expect(await findByText("FLAC · 1411 kbps")).toBeTruthy();
     expect(mockGetCanonicalAlbumTracks).toHaveBeenCalledWith("30");
+  });
+});
+
+describe("NowPlayingScreen sleep timer", () => {
+  beforeEach(() =>
+    jest.useFakeTimers({
+      now: new Date(2026, 0, 5, 23, 12),
+      doNotFake: ["setImmediate", "queueMicrotask", "nextTick"],
+    }),
+  );
+  afterEach(async () => {
+    await act(async () => engine.sleepTimerEnd());
+    jest.useRealTimers();
+  });
+
+  const pass = (minutes: number) =>
+    act(async () => {
+      jest.advanceTimersByTime(minutes * 60_000);
+    });
+
+  it("counts down on the player once a time is picked, and can add to it", async () => {
+    const screen = await renderPlaying();
+    expect(screen.queryByLabelText(/^Sleep timer/)).toBeNull();
+
+    await fireEvent.press(screen.getByLabelText("30 Minutes"));
+    expect(screen.getByText("30 min")).toBeTruthy();
+    expect(screen.getByText(/^Stops at 11:42/)).toBeTruthy();
+
+    await pass(6);
+    expect(screen.getByLabelText("Sleep timer, 24 minutes left")).toBeTruthy();
+
+    await fireEvent.press(screen.getByLabelText("Add 5 Minutes"));
+    expect(screen.getByText("29 min")).toBeTruthy();
+    expect(screen.getByText(/^Stops at 11:47/)).toBeTruthy();
+
+    await fireEvent.press(screen.getByLabelText("Turn Off"));
+    expect(screen.queryByLabelText(/^Sleep timer/)).toBeNull();
+    expect(player.clearSleepTimer).toHaveBeenCalled();
+  });
+
+  it("names the song or album it stops after, and goes once it has", async () => {
+    const screen = await renderPlaying();
+
+    await fireEvent.press(screen.getByLabelText("End of Song"));
+    expect(screen.getByLabelText("Sleep timer, End of Song")).toBeTruthy();
+    expect(
+      screen.getByText("Stops after “Everything In Its Right Place”"),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Add 5 Minutes")).toBeNull();
+
+    await fireEvent.press(screen.getByLabelText("End of Album"));
+    expect(screen.getByText("Stops after “Kid A”")).toBeTruthy();
+
+    await act(async () => engine.sleepTimerEnd());
+    expect(screen.queryByLabelText(/^Sleep timer/)).toBeNull();
+  });
+
+  it("starts a custom time, showing when it stops", async () => {
+    const screen = await renderPlaying();
+    await fireEvent.press(screen.getByLabelText("Custom…"));
+    expect(await screen.findByText("1 hr 30 min")).toBeTruthy();
+
+    await fireEvent(
+      screen.getByLabelText(/^Time until the music stops/),
+      "valueChange",
+      79.9999998,
+    );
+    expect(screen.getByText("1 hr 20 min")).toBeTruthy();
+    expect(screen.getByText(/^Stops at 12:32/)).toBeTruthy();
+    await fireEvent.press(screen.getByText("Start"));
+
+    expect(player.sleepAfter).toHaveBeenCalledWith(80 * 60, 10);
+    expect(screen.queryByText("Custom Timer")).toBeNull();
+    expect(screen.getByText("80 min")).toBeTruthy();
   });
 });

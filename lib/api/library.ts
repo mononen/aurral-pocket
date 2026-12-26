@@ -13,6 +13,7 @@ import type {
   Track,
   CoverArtResponse,
   PreviewTrack,
+  DownloadStatusEntry,
   DownloadStatusMap,
   CanonicalAlbumItem,
   CanonicalArtistItem,
@@ -192,7 +193,7 @@ function canonicalTrackToTrack(
         : null,
     streamFormat: file?.format ?? null,
     bitrateKbps: bitrate > 0 ? Math.round(bitrate / 1000) : null,
-    durationMs: file?.durationMs ?? null,
+    durationMs: file?.durationMs ?? item.metadata?.durationMs ?? null,
     sources: item.sources,
     available: streamable,
     artistName: item.artistName,
@@ -404,6 +405,9 @@ export async function getCanonicalAlbumTracks(
  * canonical numeric id only — see libraryTracksRef. An unknown id reads as
  * null. A wanted album must not, or the album page reads it as complete, so
  * the read asks for wanted records.
+ *
+ * The album row names its artist only by Library id. The page's artist carries
+ * the MBID, which a monitored album's re-search sends.
  */
 export async function getCanonicalAlbum(
   canonicalAlbumId: string,
@@ -415,7 +419,10 @@ export async function getCanonicalAlbum(
     albumId: canonicalAlbumId,
     pageSize: 1,
   });
-  return result.albums[0] ?? null;
+  const [album] = result.albums;
+  if (!album) return null;
+  const artist = result.artists.find((entry) => entry.id === album.artistId);
+  return { ...album, artistMbid: artist?.mbid || undefined };
 }
 
 /**
@@ -616,6 +623,11 @@ export async function getDownloadStatuses(albumIds: string[]) {
   });
 }
 
+/** Answers 404 or 409 for an album the map above would leave out. */
+export async function getAlbumDownloadStatus(albumId: string) {
+  return api.get<DownloadStatusEntry>(`/library/albums/${albumId}/status`);
+}
+
 export async function getArtistPreviewTracks(
   mbid: string,
   artistName?: string,
@@ -665,6 +677,38 @@ export type TrackDownloadResult = {
 /** Ask Aurral to add one song to the Library, as the web's Add to Library does. */
 export async function requestTrackDownload(track: TrackDownloadRequest) {
   return api.post<TrackDownloadResult>("/library/downloads/track", track);
+}
+
+export type OwnedTrackLookup = Pick<
+  TrackDownloadRequest,
+  | "artistName"
+  | "trackName"
+  | "albumName"
+  | "albumMbid"
+  | "artistMbid"
+  | "trackMbid"
+  | "durationMs"
+>;
+
+/** The Library's own copy of a song, or null when it has none. */
+export async function getOwnedTrack(
+  track: OwnedTrackLookup,
+): Promise<LibraryQueueTrack | null> {
+  const { owned } = await api.get<{ owned: LibraryQueueTrack | null }>(
+    "/library/downloads/track",
+    {
+      params: {
+        artistName: track.artistName,
+        trackName: track.trackName,
+        albumName: track.albumName || undefined,
+        albumMbid: track.albumMbid || undefined,
+        artistMbid: track.artistMbid || undefined,
+        trackMbid: track.trackMbid || undefined,
+        durationMs: track.durationMs ? Math.round(track.durationMs) : undefined,
+      },
+    },
+  );
+  return owned;
 }
 
 /** A song a Library download is fetching. */

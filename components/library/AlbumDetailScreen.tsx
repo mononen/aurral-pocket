@@ -19,17 +19,23 @@ import { ListStatus } from "@/components/detail/ListStatus";
 import { pluginMenuSection } from "@/components/plugins/PluginMenuActions";
 import {
   ARTWORK_SHADOW,
-  PlayerColors,
+  usePlayerColors,
 } from "@/components/player/player-colors";
 import { CircleButton } from "@/components/ui/CircleButton";
 import { PLAY_ROW_HEIGHT, PlayRow } from "@/components/ui/PlayRow";
 import { SectionLabel } from "@/components/ui/SectionLabel";
 import { Text } from "@/components/ui/Text";
+import { useSheet } from "@/components/ui/AppSheet";
+import { SaveStatusChip } from "@/components/offline/SaveStatusChip";
+import { AlbumDownloadSheet } from "./AlbumDownloadSheet";
+import { AlbumSectionHeading } from "./AlbumGroupHeading";
 import { AlbumStatusBadge } from "./AlbumStatusBadge";
+import { AlbumViewTabs } from "./AlbumViewTabs";
 import { CoverArtImage } from "./CoverArtImage";
 import { DiscHeading } from "./DiscHeading";
 import type { LibraryRequest } from "./AddToLibraryButton";
-import { EditionClipRow } from "./EditionClipRow";
+import { PreviewTrackRow } from "./PreviewTrackRow";
+import { NumberWidthProbe } from "./TrackIndexSlot";
 import { TrackActionsSheet, useTrackActions } from "./TrackActionsSheet";
 import { TrackRow } from "./TrackRow";
 import { useHasPermission } from "@/hooks/auth/use-has-permission";
@@ -37,24 +43,26 @@ import {
   invalidateEditionReads,
   useAlbumEditions,
 } from "@/hooks/library/use-album-editions";
-import { stopPreviewClip } from "@/hooks/library/use-audio-preview";
 import {
   invalidateArtistAlbums,
   useDeleteAlbum,
   useResearchAlbum,
 } from "@/hooks/library/use-album-actions";
 import {
+  ALBUM_DOWNLOAD_POLL_MS,
+  useAlbumDownload,
+} from "@/hooks/library/use-album-download";
+import {
   type EditionTrack,
   useEditionTracks,
   useReleaseGroupTracks,
 } from "@/hooks/library/use-edition-tracks";
 import { useCoverArtUrl } from "@/hooks/library/use-cover-art-url";
-import { useDownloadStatuses } from "@/hooks/library/use-download-statuses";
+import { useAlbumDownloadStatus } from "@/hooks/library/use-download-statuses";
 import { useLibraryAlbum } from "@/hooks/library/use-library-albums";
 import { useToggleFavorite } from "@/hooks/library/use-library-favorites";
 import { useLibraryTracks } from "@/hooks/library/use-library-tracks";
 import { useSaveOffline } from "@/hooks/offline/use-save-offline";
-import { usePlayTrack } from "@/hooks/library/use-play-track";
 import {
   useQueueActions,
   type QueuePlace,
@@ -62,13 +70,24 @@ import {
 import { useBackSwipeStrip } from "@/hooks/use-back-swipe-strip";
 import { useDetailScroll } from "@/hooks/use-detail-scroll";
 import { useCoverTint } from "@/hooks/player/use-cover-color";
+import { useAlbumGroups } from "@/hooks/plugins/use-album-groups";
 import { usePluginActions } from "@/hooks/plugins/use-plugin-actions";
+import {
+  useStartQueue,
+  type StartQueueOptions,
+} from "@/hooks/player/use-start-queue";
 import { useStartRadio } from "@/hooks/player/use-start-radio";
-import { useColorScheme } from "@/hooks/use-color-scheme";
 import { discHeadings, discOf, discTitles } from "@/lib/album-discs";
+import {
+  groupAlbumRows,
+  numberLines,
+  type AlbumRowOverride,
+  type GroupedAlbumRow,
+} from "@/lib/album-groups";
+import { songPlaceKey, type SongPlaces } from "@/lib/album-download";
 import { formatAlbumTrackCount } from "@/lib/album-status";
 import { notifyError } from "@/lib/feedback";
-import { formatBytes, saveStatusLine } from "@/lib/offline/format";
+import { formatBytes } from "@/lib/offline/format";
 import { usePlaybackSettings } from "@/lib/player/playback-settings";
 import { estimatedSaveBytes } from "@/lib/player/transcoding";
 import { useIsOffline } from "@/lib/offline/network";
@@ -76,26 +95,38 @@ import { canPlayNow, saveAlbum } from "@/lib/offline/saved-library";
 import { setAlbumEdition } from "@/lib/api/library";
 import { formatTrackCount } from "@/lib/discover/format";
 import {
-  editionClipItem,
   editionLabel,
+  editionPreviewId,
+  editionPreviewItem,
   editionRows,
   editionSubtitle,
   libraryAlbumRows,
   type AlbumRow,
 } from "@/lib/editions";
 import {
+  editionTrackRequest,
   libraryTrackRequest,
   type RequestAlbum,
 } from "@/lib/library-downloads";
-import { albumDownloadStatus } from "@/lib/library-read";
+import { managedAlbumId } from "@/lib/library-read";
 import { invalidateLibraryLists } from "@/hooks/library/library-lists";
+import { useColors } from "@/hooks/use-colors";
 import { libraryKeys } from "@/lib/query-keys";
-import type { PlayerAlbumContext } from "@/lib/player/track-item";
-import { Colors, Fonts } from "@/constants/theme";
+import { togglePlayback, useCurrentTrack } from "@/lib/player/player";
+import {
+  isSongOf,
+  libraryTrackItem,
+  type PlayerAlbumContext,
+} from "@/lib/player/track-item";
+import { Fonts } from "@/constants/theme";
 import { IS_ANDROID, IS_IOS } from "@/constants/platform";
 import { nativeIcon } from "@/constants/icons";
 import { checkableMenuItem } from "@/components/ui/MenuOptions";
-import type { DownloadStatusValue, Track } from "@/lib/types/library";
+import type {
+  DownloadStatusEntry,
+  DownloadStatusValue,
+  Track,
+} from "@/lib/types/library";
 import { releaseYear } from "@/lib/date-time";
 import { useOpenArtist } from "@/hooks/use-open-artist";
 import { useHeroCoverSize } from "@/hooks/use-hero-cover-size";
@@ -130,9 +161,8 @@ type AlbumRouteParams = {
  * null and the page still works from the params alone.
  */
 export function AlbumDetailScreen() {
-  const scheme = useColorScheme();
-  const colors = Colors[scheme];
-  const heroColors = PlayerColors[scheme];
+  const colors = useColors();
+  const heroColors = usePlayerColors();
   // The tint runs under the side rail; the cover, text and rows stay beside it.
   const sidePadding = useSidePadding();
   const coverSize = useHeroCoverSize();
@@ -149,16 +179,20 @@ export function AlbumDetailScreen() {
     isError: tracksFailed,
     refetch: refetchTracks,
   } = useLibraryTracks(params.ref);
-  // One album, so the polled id set stays small.
-  const { data: downloadStatuses } = useDownloadStatuses(
-    album ? [album] : undefined,
-  );
+  const isFocused = useIsFocused();
+  const managedId = album ? managedAlbumId(album) : undefined;
   // The live query wins once it has an answer; until then the status the
   // calling row already showed stands, so the two never contradict.
-  const downloadStatus =
-    (album ? albumDownloadStatus(downloadStatuses, album) : undefined) ??
-    (params.downloadStatus as DownloadStatusValue | undefined) ??
-    undefined;
+  const liveEntry = useAlbumDownloadStatus(
+    album,
+    isFocused ? ALBUM_DOWNLOAD_POLL_MS : undefined,
+  );
+  const routeStatus = params.downloadStatus as DownloadStatusValue | undefined;
+  const downloadEntry = useMemo<DownloadStatusEntry | undefined>(
+    () => liveEntry ?? (routeStatus ? { status: routeStatus } : undefined),
+    [liveEntry, routeStatus],
+  );
+  const downloadStatus = downloadEntry?.status;
 
   const albumMbid = params.albumMbid || album?.mbid || "";
   // The live record wins over the row that opened the page, which may carry
@@ -200,9 +234,9 @@ export function AlbumDetailScreen() {
     ],
   );
 
-  const play = usePlayTrack();
-  const { playNext, addToQueue, playAlbum, shuffleAlbum, queueSong } =
-    useQueueActions();
+  const startQueue = useStartQueue();
+  const currentTrack = useCurrentTrack();
+  const { playItemsNext, addItemsToQueue, queueSong } = useQueueActions();
   useBackSwipeStrip();
   const startRadio = useStartRadio();
   const pluginActions = usePluginActions(
@@ -224,23 +258,19 @@ export function AlbumDetailScreen() {
     }),
     [artistName, artistMbid, title, albumMbid, album?.releaseDate],
   );
-  const clipItem = useCallback(
+  const previewItem = useCallback(
     (track: EditionTrack) =>
-      editionClipItem(track, {
-        artistName,
-        albumTitle: title,
-        artwork: artworkUrl,
-        artistMbid,
+      editionPreviewItem(track, {
+        ...playContext,
+        artistMbid: artistMbid || null,
       }),
-    [artistName, title, artworkUrl, artistMbid],
+    [playContext, artistMbid],
   );
-  const openClipActions = useCallback(
-    (track: EditionTrack, libraryRequest: LibraryRequest) =>
-      openTrackItem(clipItem(track), playContext, {
+  const openPreviewActions = useCallback(
+    (track: EditionTrack, libraryRequest: LibraryRequest | null) =>
+      openTrackItem(previewItem(track), playContext, {
         title: track.title,
-        // A clip is only a cut of the song, not a file to keep.
-        canSaveOffline: false,
-        libraryRequest,
+        libraryRequest: libraryRequest ?? undefined,
         // Under the album's artist, as the Library's own rows send.
         playlistTrack: artistName
           ? {
@@ -251,14 +281,14 @@ export function AlbumDetailScreen() {
             }
           : undefined,
       }),
-    [openTrackItem, clipItem, playContext, artistName, title, artistMbid],
+    [openTrackItem, previewItem, playContext, artistName, title, artistMbid],
   );
-  const queueClip = useCallback(
+  const queuePreview = useCallback(
     (track: EditionTrack, place: QueuePlace) => {
-      const item = clipItem(track);
+      const item = previewItem(track);
       if (item) void queueSong({ item, album: playContext }, place);
     },
-    [clipItem, queueSong, playContext],
+    [previewItem, queueSong, playContext],
   );
   const toggleFavorite = useToggleFavorite();
   // Shows the tap at once. A refused toggle falls back to the album's own flag.
@@ -292,7 +322,6 @@ export function AlbumDetailScreen() {
   // The album leaves the Library with its last song. Judged by the list read
   // after the delete, and only while this page shows, so no other page pops.
   const [songDeleted, setSongDeleted] = useState(false);
-  const isFocused = useIsFocused();
   useEffect(() => {
     if (songDeleted && isFocused && tracks?.length === 0) router.back();
   }, [songDeleted, isFocused, tracks, router]);
@@ -342,7 +371,7 @@ export function AlbumDetailScreen() {
     () => placedRows?.flatMap((row) => (row.track ? [row.track] : [])),
     [placedRows],
   );
-  // A track the Library lacks offers its clip, so clips load only then.
+  // These name the clips, which only a track with no file can play.
   const hasMissingRows = !!placedRows?.some((row) => row.missing);
   const { tracks: libraryEditionClips } = useEditionTracks(
     albumMbid || undefined,
@@ -365,7 +394,7 @@ export function AlbumDetailScreen() {
   );
 
   // Re-renders the rows' unavailable state as the connection comes and goes.
-  useIsOffline();
+  const offline = useIsOffline();
   const saveOffline = useSaveOffline({
     kind: "album",
     id: params.ref,
@@ -402,6 +431,25 @@ export function AlbumDetailScreen() {
       (savedTracks ?? []).map((track) => ({ key: track.id, track })),
     [placedRows, savedTracks],
   );
+  const songPlaces = useMemo<SongPlaces>(
+    () =>
+      new Map(
+        albumRows.map((row) => {
+          const song = row.track ?? row.missing;
+          return [
+            songPlaceKey(row.track?.trackName ?? song.title),
+            { disc: discOf(song), number: song.trackNumber },
+          ];
+        }),
+      ),
+    [albumRows],
+  );
+  const { download, songsStatus } = useAlbumDownload(
+    album,
+    downloadEntry,
+    songPlaces,
+  );
+  const downloadSheet = useSheet();
   const showTracksLoading = (tracksLoading || placesPending) && !savedTracks;
   // A copy saved offline still lists, so only an album with none says so.
   const tracksUnavailable = tracksFailed && !tracks && !savedTracks;
@@ -409,7 +457,10 @@ export function AlbumDetailScreen() {
   const albumBytes = albumTracks
     .filter((track) => track.streamPath)
     .reduce((sum, track) => sum + estimatedSaveBytes(track, saveQuality), 0);
-  const saveLine = saveStatusLine(saveOffline.status);
+  const unfinishedSave =
+    saveOffline.status && saveOffline.status.state !== "saved"
+      ? saveOffline.status
+      : null;
   // Aurral drops a deleted song from the album's count, so the rows the page
   // lists count too, as on the web: a delete reads 11/12, not 11/11.
   const shownTrackCount = Math.max(
@@ -491,23 +542,78 @@ export function AlbumDetailScreen() {
     );
   }, [albumRows, libraryEditionTracks]);
 
+  // A plugin can group the Library's list under headings, as on the web.
+  const albumTrackIds = useMemo(
+    () => albumRows.flatMap((row) => (row.track ? [row.track.id] : [])),
+    [albumRows],
+  );
+  const albumGroups = useAlbumGroups(album?.id, albumTrackIds, {
+    previewing: !!previewRelease,
+  });
+  const shownRows = useMemo<GroupedAlbumRow<AlbumRow>[]>(
+    () =>
+      albumGroups.groups.length > 0
+        ? groupAlbumRows(
+            albumRows,
+            albumHeadings,
+            albumGroups.groups,
+            (row) => row.track?.id ?? null,
+            (row) => row.track?.durationMs ?? 0,
+          )
+        : albumRows.map((row, index) => ({
+            row,
+            section: { kind: "disc", title: albumHeadings[index] },
+            override: {},
+          })),
+    [albumRows, albumHeadings, albumGroups.groups],
+  );
+  // A group can number its tracks with text, such as "II" or "XIII–XV". A
+  // range wraps after its dash, and the slot is as wide as the widest line,
+  // measured by the probe below the list. Digits alone keep sizing by the
+  // highest number.
+  const textNumbers = useMemo(() => {
+    const numbers = shownRows.flatMap(({ override }) =>
+      override.number === undefined ? [] : [override.number],
+    );
+    if (numbers.every((number) => /^\d*$/.test(number))) return undefined;
+    return [
+      ...new Set([...numbers, String(highestTrackNumber)].flatMap(numberLines)),
+    ];
+  }, [shownRows, highestTrackNumber]);
+  const [measuredNumberWidth, setMeasuredNumberWidth] = useState<number>();
+  const numberWidth = textNumbers ? measuredNumberWidth : undefined;
+
   // Play follows the list as shown, so nothing plays until the edition's list
   // is in.
-  const listTracks = useMemo<Track[]>(() => {
-    if (!previewRelease) return albumTracks;
+  const listRows = useMemo<AlbumRow[]>(() => {
+    if (!previewRelease) return albumRows;
     if (!preview) return [];
     return [
-      ...preview.rows.flatMap((row) =>
-        row.libraryTrack?.streamPath ? [row.libraryTrack] : [],
+      ...preview.rows.map(({ key, editionTrack, libraryTrack }): AlbumRow =>
+        libraryTrack?.streamPath
+          ? { key, track: libraryTrack }
+          : { key, missing: editionTrack },
       ),
-      ...preview.extras,
+      ...preview.extras.map((track) => ({ key: track.id, track })),
     ];
-  }, [previewRelease, preview, albumTracks]);
+  }, [previewRelease, preview, albumRows]);
+  // Built at the tap: each URL carries the session token.
+  const listItems = () =>
+    listRows.flatMap(
+      ({ track, missing }) =>
+        (track
+          ? libraryTrackItem(track, playContext)
+          : previewItem(clipTrackByRecording.get(missing.id) ?? missing)) ?? [],
+    );
+  const playList = (options: StartQueueOptions) =>
+    void startQueue(listItems(), playContext, options);
+  /** A preview that's already playing pauses or resumes instead. */
+  const playPreview = (startId: string) =>
+    isSongOf(currentTrack, startId)
+      ? void togglePlayback()
+      : playList({ startId });
 
-  // Leaving the page must not leave a clip playing behind it.
-  useEffect(() => () => stopPreviewClip(), []);
-
-  const canSwitchEdition = !!album && hasPermission("addAlbum");
+  const canSwitchEdition = !!album && hasPermission("editAlbumMetadata");
   const switchEdition = useMutation({
     mutationFn: async (releaseMbid: string) => {
       if (album) await setAlbumEdition(album.id, releaseMbid);
@@ -535,12 +641,14 @@ export function AlbumDetailScreen() {
 
   /**
    * A Library track's row. `number` and `popular` come from a previewed
-   * edition, which flags its own popular tracks.
+   * edition, which flags its own popular tracks, and `override` from a
+   * plugin's album groups, which change only how the list shows the track.
    */
   const renderTrack = (
     track: Track,
     number?: number,
     popular = !!track.mbid && popularRecordings.has(track.mbid),
+    override: AlbumRowOverride = {},
   ) => {
     // A track the Library lists without a file can be asked for again.
     const libraryRequest = track.hasFile
@@ -553,22 +661,55 @@ export function AlbumDetailScreen() {
         key={track.id}
         track={number === undefined ? track : { ...track, trackNumber: number }}
         highestNumber={highestTrackNumber}
+        display={{
+          title: override.title,
+          number: override.number,
+          numberWidth,
+        }}
         // A track with no credit of its own is the album artist's.
-        artist={track.artistName || artistName}
+        artist={override.artist ?? (track.artistName || artistName)}
         popular={popular}
         unavailable={!canPlayNow(track.id)}
         // A saved album's toolbar already says its tracks are on the phone.
         markSaved={saveOffline.status?.state !== "saved"}
         libraryRequest={libraryRequest}
-        onPress={() => void play(listTracks, track, playContext)}
+        onPress={() =>
+          track.streamPath
+            ? playList({ startId: track.id })
+            : playPreview(track.id)
+        }
         onLongPress={openActions}
         onMenuPress={openActions}
-        onQueue={(place) =>
-          void queueSong({ track, album: playContext }, place)
-        }
+        onQueue={(place) => {
+          const item = libraryTrackItem(track, playContext);
+          if (item) void queueSong({ item, album: playContext }, place);
+        }}
       />
     );
   };
+
+  /** The row of a track the Library has no file for. */
+  const renderPreview = (
+    track: EditionTrack,
+    libraryTrack: Track | null = null,
+  ) => (
+    <PreviewTrackRow
+      track={track}
+      highestNumber={highestTrackNumber}
+      numberWidth={preview ? undefined : numberWidth}
+      albumArtist={artistName}
+      // A track the Library lists is monitored in its album, not fetched alone.
+      libraryRequest={{
+        request: libraryTrack
+          ? libraryTrackRequest(libraryTrack, requestAlbum)
+          : editionTrackRequest(track, requestAlbum),
+      }}
+      unavailable={offline}
+      onPress={() => playPreview(editionPreviewId(track))}
+      onOpenActions={openPreviewActions}
+      onQueue={queuePreview}
+    />
+  );
 
   // As on the web, only a Library album shows how many have files, in amber
   // while songs are missing.
@@ -622,13 +763,13 @@ export function AlbumDetailScreen() {
         >
           <Stack.Toolbar.MenuAction
             icon={nativeIcon("playNext")}
-            onPress={() => void playNext(albumTracks, playContext)}
+            onPress={() => void playItemsNext(listItems(), playContext)}
           >
             Play Next
           </Stack.Toolbar.MenuAction>
           <Stack.Toolbar.MenuAction
             icon={nativeIcon("addToQueue")}
-            onPress={() => void addToQueue(albumTracks, playContext)}
+            onPress={() => void addItemsToQueue(listItems(), playContext)}
           >
             Add to Queue
           </Stack.Toolbar.MenuAction>
@@ -656,10 +797,7 @@ export function AlbumDetailScreen() {
                     // Android menus drop subtitles, and names repeat, so the
                     // year and length go in the title there.
                     subtitle={IS_IOS ? detail : undefined}
-                    onPress={() => {
-                      stopPreviewClip();
-                      editions.view(edition.id);
-                    }}
+                    onPress={() => editions.view(edition.id)}
                   >
                     {IS_IOS ? edition.name : `${edition.name} · ${detail}`}
                   </Stack.Toolbar.MenuAction>
@@ -725,11 +863,6 @@ export function AlbumDetailScreen() {
                 index > 0 ? [" · ", part] : [part],
               )}
             </Text>
-            {saveLine ? (
-              <Text variant="caption" style={{ color: heroColors.subtle }}>
-                {saveLine}
-              </Text>
-            ) : null}
             {previewRelease && editions.libraryEdition ? (
               <View style={styles.editionNote}>
                 <Text
@@ -773,23 +906,30 @@ export function AlbumDetailScreen() {
                 ) : null}
               </View>
             ) : null}
-            {album && (
-              <AlbumStatusBadge
-                album={album}
-                complete={complete}
-                downloadStatus={downloadStatus}
-              />
-            )}
+            {album || unfinishedSave ? (
+              <View style={styles.chips}>
+                {album ? (
+                  <AlbumStatusBadge
+                    album={album}
+                    complete={complete}
+                    downloadStatus={downloadStatus}
+                    download={download}
+                    onPressDownload={downloadSheet.present}
+                  />
+                ) : null}
+                <SaveStatusChip status={unfinishedSave} />
+              </View>
+            ) : null}
           </DetailHero>
 
           <PlayRow
             title={title}
-            disabled={listTracks.length === 0}
-            onPlay={() => void playAlbum(listTracks, playContext)}
-            onShuffle={() => void shuffleAlbum(listTracks, playContext)}
+            disabled={listRows.length === 0}
+            onPlay={() => playList({ shuffled: false })}
+            onShuffle={() => playList({ shuffled: true })}
           >
-            {/* Shows while the album loads, so the heart doesn't pop in. The
-                spacer keeps Play centered when the album can't be favorited. */}
+            {/* Shows while the album loads, so the heart doesn't pop in. An
+                album that can't be favorited gets Play and Shuffle pills. */}
             {albumLoading || album?.identityKey ? (
               <CircleButton
                 icon={isFavorite ? "favorited" : "favorite"}
@@ -801,10 +941,18 @@ export function AlbumDetailScreen() {
                 }
                 onPress={handleToggleFavorite}
               />
-            ) : (
-              <View style={styles.circleSpacer} />
-            )}
+            ) : null}
           </PlayRow>
+
+          {albumGroups.tabs && listsTracks && !preview ? (
+            <View style={styles.groupTabs}>
+              <AlbumViewTabs
+                groupsLabel={albumGroups.tabs.tab}
+                selected={albumGroups.tabs.view}
+                onSelect={albumGroups.tabs.choose}
+              />
+            </View>
+          ) : null}
 
           {!listsTracks ? (
             <ListStatus
@@ -829,23 +977,13 @@ export function AlbumDetailScreen() {
                     title={previewHeadings[index]}
                     first={index === 0}
                   />
-                  {row.libraryTrack?.streamPath ? (
-                    renderTrack(
-                      row.libraryTrack,
-                      row.editionTrack.trackNumber,
-                      row.editionTrack.popular,
-                    )
-                  ) : (
-                    <EditionClipRow
-                      track={row.editionTrack}
-                      highestNumber={highestTrackNumber}
-                      album={requestAlbum}
-                      libraryTrack={row.libraryTrack}
-                      artwork={artworkUrl}
-                      onOpenActions={openClipActions}
-                      onQueue={queueClip}
-                    />
-                  )}
+                  {row.libraryTrack?.streamPath
+                    ? renderTrack(
+                        row.libraryTrack,
+                        row.editionTrack.trackNumber,
+                        row.editionTrack.popular,
+                      )
+                    : renderPreview(row.editionTrack, row.libraryTrack)}
                 </Fragment>
               ))}
               {preview.extras.length > 0 ? (
@@ -856,25 +994,24 @@ export function AlbumDetailScreen() {
               {preview.extras.map((track) => renderTrack(track))}
             </>
           ) : (
-            albumRows.map((row, index) => (
-              <Fragment key={row.key}>
-                <DiscHeading title={albumHeadings[index]} first={index === 0} />
-                {row.track ? (
-                  renderTrack(row.track)
-                ) : (
-                  <EditionClipRow
-                    track={
-                      clipTrackByRecording.get(row.missing.id) ?? row.missing
-                    }
-                    highestNumber={highestTrackNumber}
-                    album={requestAlbum}
-                    artwork={artworkUrl}
-                    onOpenActions={openClipActions}
-                    onQueue={queueClip}
-                  />
-                )}
-              </Fragment>
-            ))
+            <>
+              {textNumbers ? (
+                <NumberWidthProbe
+                  lines={textNumbers}
+                  onWidth={setMeasuredNumberWidth}
+                />
+              ) : null}
+              {shownRows.map(({ row, section, override }, index) => (
+                <Fragment key={row.key}>
+                  <AlbumSectionHeading section={section} first={index === 0} />
+                  {row.track
+                    ? renderTrack(row.track, undefined, undefined, override)
+                    : renderPreview(
+                        clipTrackByRecording.get(row.missing.id) ?? row.missing,
+                      )}
+                </Fragment>
+              ))}
+            </>
           )}
         </View>
       </Animated.ScrollView>
@@ -883,6 +1020,15 @@ export function AlbumDetailScreen() {
         target={trackActions.target}
         onClose={trackActions.close}
         onDeleted={() => setSongDeleted(true)}
+      />
+      <AlbumDownloadSheet
+        sheet={downloadSheet}
+        album={{ title, mbid: albumMbid, coverUrl }}
+        download={complete ? null : download}
+        complete={complete}
+        songsStatus={songsStatus}
+        stoppableAlbumId={liveEntry?.canCancel ? managedId : undefined}
+        onShowActivity={() => router.push("/activity")}
       />
     </View>
   );
@@ -897,8 +1043,11 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     boxShadow: ARTWORK_SHADOW,
   },
-  circleSpacer: {
-    width: PLAY_ROW_HEIGHT,
+  chips: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: 6,
   },
   centered: {
     textAlign: "center",
@@ -915,6 +1064,9 @@ const styles = StyleSheet.create({
   },
   editionActionLabel: {
     ...Fonts.semiBold,
+  },
+  groupTabs: {
+    paddingBottom: 8,
   },
   extrasLabel: {
     paddingHorizontal: 16,

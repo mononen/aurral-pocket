@@ -58,6 +58,8 @@ export const SEARCH_PLACEHOLDERS = {
   playlist: "Search this playlist",
   flow: "Search this flow",
   nearbyShows: "Search artists or events",
+  exploreGenres: "Search genres",
+  explorePlaylists: "Filter playlists",
   search: "Artists, songs, playlists, #tags...",
 } as const;
 
@@ -111,6 +113,14 @@ export function layoutSearchBar(
     ...(IS_IOS ? { headerSearchBarOptions: searchBar } : {}),
   };
 }
+
+/**
+ * The space iOS leaves under a header's search bar before the page starts,
+ * measured on an iPhone at 10 points. A row right under the bar takes this off
+ * its top padding, so the bar is as far from it as the next row is. Android's
+ * search sits in the toolbar and leaves none.
+ */
+export const SEARCH_BAR_BOTTOM_GAP = IS_IOS ? 10 : 0;
 
 type ThemeColors = { background: string; text: string; subtle: string };
 
@@ -170,6 +180,12 @@ export const TOP_TRACKS_SCREEN_OPTIONS = {
   title: "Top Tracks",
   headerLargeTitleEnabled: true,
   headerBackButtonDisplayMode: "minimal",
+} as const;
+
+/** An artist's songs saved on the phone, opened from the page offline. */
+export const SAVED_ARTIST_SONGS_SCREEN_OPTIONS = {
+  ...TOP_TRACKS_SCREEN_OPTIONS,
+  title: "Saved Songs",
 } as const;
 
 /** An artist's Library songs, opened from Show All on the artist page. */

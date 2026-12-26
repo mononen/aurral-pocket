@@ -3,6 +3,7 @@ import Lyrics from "@expo/material-symbols/lyrics.xml";
 import AccountCircle from "@expo/material-symbols/account_circle.xml";
 import Add from "@expo/material-symbols/add.xml";
 import Album from "@expo/material-symbols/album.xml";
+import ArrowBack from "@expo/material-symbols/arrow_back.xml";
 import ArrowCircleDown from "@expo/material-symbols/arrow_circle_down.xml";
 import ArrowDropDown from "@expo/material-symbols/arrow_drop_down.xml";
 import ArrowDropUp from "@expo/material-symbols/arrow_drop_up.xml";
@@ -41,6 +42,9 @@ import Edit from "@expo/material-symbols/edit.xml";
 import Error from "@expo/material-symbols/error.xml";
 import Event from "@expo/material-symbols/event.xml";
 import Explore from "@expo/material-symbols/explore.xml";
+import TravelExplore from "@expo/material-symbols/travel_explore.xml";
+import CalendarAddOn from "@expo/material-symbols/calendar_add_on.xml";
+import ConversionPath from "@expo/material-symbols/conversion_path.xml";
 import Extension from "@expo/material-symbols/extension.xml";
 import Favorite from "@expo/material-symbols/favorite.xml";
 import FileDownloadOff from "@expo/material-symbols/file_download_off.xml";
@@ -59,6 +63,7 @@ import KeyboardArrowDown from "@expo/material-symbols/keyboard_arrow_down.xml";
 import KeyboardArrowUp from "@expo/material-symbols/keyboard_arrow_up.xml";
 import Layers from "@expo/material-symbols/layers.xml";
 import LibraryAdd from "@expo/material-symbols/library_add.xml";
+import LibraryBooks from "@expo/material-symbols/library_books.xml";
 import LibraryMusic from "@expo/material-symbols/library_music.xml";
 import Link from "@expo/material-symbols/link.xml";
 import LocalFireDepartment from "@expo/material-symbols/local_fire_department.xml";
@@ -71,6 +76,7 @@ import MoreVert from "@expo/material-symbols/more_vert.xml";
 import MusicNote from "@expo/material-symbols/music_note.xml";
 import Notifications from "@expo/material-symbols/notifications.xml";
 import OpenInNew from "@expo/material-symbols/open_in_new.xml";
+import PaletteSymbol from "@expo/material-symbols/palette.xml";
 import Pause from "@expo/material-symbols/pause.xml";
 import PauseCircle from "@expo/material-symbols/pause_circle.xml";
 import Person from "@expo/material-symbols/person.xml";
@@ -102,8 +108,10 @@ import Star from "@expo/material-symbols/star.xml";
 import Stars from "@expo/material-symbols/stars.xml";
 import StopCircle from "@expo/material-symbols/stop_circle.xml";
 import SwapVert from "@expo/material-symbols/swap_vert.xml";
+import SwapVerticalCircle from "@expo/material-symbols/swap_vertical_circle.xml";
 import Sync from "@expo/material-symbols/sync.xml";
 import Update from "@expo/material-symbols/update.xml";
+import Bedtime from "@expo/material-symbols/bedtime.xml";
 import BottomNavigation from "@expo/material-symbols/bottom_navigation.xml";
 import TextFields from "@expo/material-symbols/text_fields.xml";
 import ThumbDown from "@expo/material-symbols/thumb_down.xml";
@@ -127,11 +135,13 @@ export const ANDROID_DRAWABLES: Record<IconKey, ImageSourcePropType> = {
   addToQueue: QueueMusic,
   blend: Merge,
   block: Block,
+  bridge: ConversionPath,
   cancel: Cancel,
   clear: Cancel,
   close: Close,
   collaborators: Group,
   convertToStatic: Bookmark,
+  customColor: PaletteSymbol,
   customFlow: Tune,
   delete: Delete,
   download: CloudDownload,
@@ -163,22 +173,24 @@ export const ANDROID_DRAWABLES: Record<IconKey, ImageSourcePropType> = {
   copyLink: ContentCopy,
   share: Share,
   shuffle: Shuffle,
+  sleep: Bedtime,
+  sleeping: Bedtime,
   start: PlayCircle,
   startRadio: Radio,
   stopDownload: StopCircle,
   turnOff: PowerSettingsNew,
+  swapSongs: SwapVerticalCircle,
   stopSharing: StopCircle,
   unblock: CheckCircle,
   next: SkipNext,
   pause: Pause,
   play: PlayArrow,
-  playClip: PlayCircle,
-  pauseClip: PauseCircle,
   previous: SkipPrevious,
   queue: QueueMusic,
   repeat: Repeat,
   repeatOne: RepeatOne,
   lyrics: Lyrics,
+  back: ArrowBack,
   check: Check,
   chevronDown: KeyboardArrowDown,
   chevronForward: ChevronRight,
@@ -213,15 +225,19 @@ export const ANDROID_DRAWABLES: Record<IconKey, ImageSourcePropType> = {
   artistPhoto: Person,
   bug: BugReport,
   calendar: CalendarToday,
+  community: Group,
   deeperCuts: Layers,
   discover: Explore,
+  explore: TravelExplore,
   flow: GraphicEq,
   forYou: Stars,
   genre: Sell,
   headphones: Headphones,
   info: Info,
+  library: LibraryBooks,
   location: LocationOn,
   monitoring: Notifications,
+  newReleases: CalendarAddOn,
   photo: Image,
   plainCover: TextFields,
   playlist: LibraryMusic,

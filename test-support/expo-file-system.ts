@@ -45,9 +45,11 @@ type DownloadPauseState = {
 const files = new Map<string, number>();
 /** What a file written as text holds. Downloaded files keep only a size. */
 const texts = new Map<string, string>();
-const directories = new Set<string>();
 /** When each file last changed, in epoch ms. Files not listed read as 0. */
 const modified = new Map<string, number>();
+/** The app's own folders, there from the start as on a phone. */
+const ROOTS = ["file:///documents", "file:///caches"];
+const directories = new Set<string>(ROOTS);
 export const downloads: Download[] = [];
 
 function join(parts: unknown[]): string {
@@ -95,6 +97,22 @@ export class File {
     if (!files.has(this.uri)) throw new Error("No such file");
     return texts.get(this.uri) ?? "";
   }
+  async move(
+    destination: File,
+    { overwrite = false }: { overwrite?: boolean } = {},
+  ): Promise<void> {
+    if (!files.has(this.uri)) throw new Error("No such file");
+    if (files.has(destination.uri) && !overwrite) {
+      throw new Error("Destination already exists");
+    }
+    files.set(destination.uri, files.get(this.uri)!);
+    const text = texts.get(this.uri);
+    if (text === undefined) texts.delete(destination.uri);
+    else texts.set(destination.uri, text);
+    files.delete(this.uri);
+    texts.delete(this.uri);
+    this.uri = destination.uri;
+  }
   open() {
     return {
       close() {},
@@ -114,13 +132,6 @@ export class File {
       size: files.get(this.uri),
       modificationTime: modified.get(this.uri) ?? 0,
     };
-  }
-  move(destination: File): void {
-    const bytes = files.get(this.uri);
-    if (bytes === undefined) throw new Error("No such file");
-    files.delete(this.uri);
-    files.set(destination.uri, bytes);
-    this.uri = destination.uri;
   }
 
   static createDownloadTask(
@@ -355,5 +366,6 @@ export function resetFileSystem(): void {
   texts.clear();
   modified.clear();
   directories.clear();
+  ROOTS.forEach((root) => directories.add(root));
   downloads.length = 0;
 }

@@ -80,7 +80,8 @@ export type LibrarySearchTrack = {
 
 /**
  * One of the user's own flows or static playlists from `GET /search/library`,
- * matched by its name or by a song in it. Empty without `accessPlaylists`.
+ * matched by its name or by a song in it. Flows need `accessFlows`, and
+ * playlists `accessPlaylists`.
  */
 export type LibrarySearchPlaylist = {
   id: string;
@@ -154,6 +155,7 @@ export type CatalogSong = {
   artistMbid: string | null;
   /** The album's cover, an absolute URL. */
   coverUrl: string | null;
+  durationMs: number | null;
   inLibrary: boolean;
 };
 
@@ -163,10 +165,14 @@ export type CatalogSearchWire = {
   status: "ok" | "unavailable";
   artists: SearchArtist[];
   albums: (Omit<SearchAlbum, "id" | "type"> & { id: string | null })[];
-  tracks: (Omit<CatalogSong, "albumMbid" | "artistMbid" | "coverUrl"> & {
+  tracks: (Omit<
+    CatalogSong,
+    "albumMbid" | "artistMbid" | "coverUrl" | "durationMs"
+  > & {
     albumMbid?: string | null;
     artistMbid?: string | null;
     coverUrl?: string | null;
+    durationMs?: number | null;
   })[];
 };
 
@@ -270,7 +276,7 @@ export type BasedOnArtist = {
 };
 
 /** Where a Browse playlist comes from. Its id is only unique within one. */
-export type BrowseProvider = "deezer" | "mix" | "discovery";
+export type BrowseProvider = "deezer" | "mix" | "discovery" | "community";
 
 export type EditorialPlaylistSummary = {
   provider: BrowseProvider;
@@ -310,14 +316,21 @@ export type EditorialShelfResponse = {
 export type MadeForYouResponse = {
   discovery: EditorialPlaylistSummary[];
   mixes: EditorialPlaylistSummary[];
+  /** Aurral has analyzed enough Library songs to bridge two of them. */
+  canBridge: boolean;
 };
 
 export type EditorialTrack = {
   artistName: string;
   trackName: string;
   albumName: string | null;
-  /** Server-relative. Null when Deezer has no clip for the track. */
+  /** Server-relative. Null when Aurral knows of no clip for the song. */
   preview_url: string | null;
+  durationMs?: number | null;
+  /** Only on songs Aurral picked from MusicBrainz, not on Deezer's. */
+  trackMbid?: string | null;
+  artistMbid?: string | null;
+  albumMbid?: string | null;
   artworkUrl: string | null;
   deezerAlbumId: string | null;
   /** Browse playlist and chart songs only. Set when the Library has the song. */
@@ -442,17 +455,6 @@ export type DiscoveryResponse = {
   configured: boolean;
 };
 
-export type RecentlyAddedArtist = {
-  id: string;
-  /** Null for an artist scanned from files that name no MusicBrainz artist. */
-  mbid: string | null;
-  artistName: string;
-  addedAt: string;
-  added?: string;
-};
-
-export type RecentlyAddedResponse = RecentlyAddedArtist[];
-
 export type RecentReleaseAlbum = {
   id: string;
   releaseGroupMbid: string;
@@ -503,6 +505,8 @@ export type ConcertEvent = {
 };
 
 export type NearbyShowsLocation = {
+  /** How the location was chosen: Aurral's guess from the IP address, or a ZIP. */
+  source: "ip" | "zip";
   /** False when the server couldn't place the ZIP or postal code it was sent. */
   resolved: boolean;
   label?: string | null;

@@ -9,6 +9,7 @@ jest.mock("@/hooks/auth/use-has-permission", () => ({
 
 jest.mock("@/lib/player/player", () => ({
   playQueueFrom: jest.fn(),
+  useCurrentTrack: () => null,
 }));
 
 jest.mock("@/hooks/library/use-library-view", () =>
@@ -60,6 +61,7 @@ const OTHER_ROUTES = [
   "artist/releases",
   "artist/top-tracks",
   "artist/songs",
+  "artist/saved-songs",
   "artist/favorites",
   "list/[kind]",
   "editorial/[provider]/[id]",

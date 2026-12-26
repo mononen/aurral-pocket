@@ -25,20 +25,24 @@ jest.mock("@/modules/tailscale", () => ({
 }));
 
 import { setAuthToken, setBaseUrl, setCustomHeaders } from "@/lib/api/client";
+import { setCastLocalAddress } from "@/lib/cast-local-address";
 import { setPlaybackSettings } from "@/lib/player/playback-settings";
 import {
   forgetQueue,
   onCastFailed,
   playQueueFrom,
+  setCastQuality,
   setCastRelay,
 } from "@/lib/player/player";
 import type { PlayerTrack } from "@/lib/player/track-item";
+import { queryClient } from "@/lib/query-client";
 import { connectedCastDevice } from "@/modules/cast-devices";
 import {
   castRelayUrls,
   startCastRelay,
   stopCastRelay,
 } from "@/modules/tailscale";
+import { fetch } from "expo/fetch";
 import { Cast, type TrackItem } from "react-native-nitro-player";
 import { callbackManager } from "react-native-nitro-player/src/hooks/callbackManager";
 
@@ -230,4 +234,214 @@ it("sends nothing while the relay the server needs can't open, and tries again w
 
   expect(startRelay).toHaveBeenCalledTimes(3);
   expect(given()["1"]).toMatch(/^http:\/\/192\.168\.1\.20:47863\//);
+});
+
+const fetchMock = jest.mocked(fetch);
+
+/** Each address that answers, by its start, with the body it answers. */
+function answers(bodies: Record<string, unknown>): void {
+  fetchMock.mockImplementation(async (url) => {
+    const prefix = Object.keys(bodies).find((start) =>
+      String(url).startsWith(start),
+    );
+    if (!prefix) throw new TypeError("Network request failed");
+    const body = bodies[prefix];
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify(body),
+      json: async () => body,
+    } as never;
+  });
+}
+
+/** The requests that went to `base`, with what they carried. */
+const requestsTo = (base: string) =>
+  fetchMock.mock.calls.filter(([url]) => String(url).startsWith(base));
+
+/** Aurral's open bootstrap, as it answers at any address. */
+const SETUP = {
+  status: "ok",
+  appVersion: "3.4.0",
+  api: { version: 2, features: ["streamFlac"] },
+  authRequired: false,
+  oidcEnabled: false,
+  dateTimeFormat: "browser",
+};
+/** The same server's, signed in through its own address. */
+const SIGNED_IN = {
+  ...SETUP,
+  authRequired: true,
+  timestamp: "2026-12-16T20:00:00.000Z",
+  user: { id: 1, username: "ada", role: "user", permissions: {} },
+  localNetworkBypass: { enabled: false, eligible: false, active: false },
+};
+
+describe("the server's address at home", () => {
+  const HOME = "http://192.168.1.10:3001";
+  afterEach(async () => {
+    fetchMock.mockReset();
+    queryClient.clear();
+    await setCastLocalAddress("");
+  });
+
+  it("plays from the one the listener saved, once it answers, with nothing of the session sent to ask", async () => {
+    await setCastLocalAddress(HOME);
+    answers({
+      [`${SERVER}/api/health/bootstrap`]: SIGNED_IN,
+      [`${HOME}/api/health/bootstrap`]: {
+        ...SETUP,
+        timestamp: "2026-12-16T20:00:01.000Z",
+      },
+    });
+    await playOn(SERVER);
+    await connect();
+
+    expect(given()["1"]).toBe(
+      `${HOME}/api/library/stream/12/1?token=t#type=audio/flac`,
+    );
+    for (const [url, init] of requestsTo(HOME)) {
+      expect(url).not.toMatch(/token/);
+      expect(init?.headers).toBeUndefined();
+    }
+  });
+
+  it("keeps the server's own address while the saved one doesn't answer", async () => {
+    await setCastLocalAddress(HOME);
+    answers({ [`${SERVER}/api/health/bootstrap`]: SIGNED_IN });
+    await playOn(SERVER);
+    await connect();
+
+    expect(requestsTo(HOME)).toHaveLength(1);
+    expect(given()["1"]).toBe(
+      `${SERVER}/api/library/stream/12/1?token=t#type=audio/flac`,
+    );
+  });
+
+  it("keeps the server's own address when another Aurral answers at the saved one", async () => {
+    await setCastLocalAddress(HOME);
+    answers({
+      [`${SERVER}/api/health/bootstrap`]: SIGNED_IN,
+      // Someone else's server, on the network the device is on now.
+      [`${HOME}/api/health/bootstrap`]: { ...SETUP, dateTimeFormat: "24h" },
+    });
+    await playOn(SERVER);
+    await connect();
+
+    expect(given()["1"]).toBe(
+      `${SERVER}/api/library/stream/12/1?token=t#type=audio/flac`,
+    );
+  });
+
+  it("finds it for an admin on an aurral.dev address, among the ones the server lists, by the server's name", async () => {
+    answers({
+      [`${SERVER}/api/health/bootstrap`]: {
+        ...SIGNED_IN,
+        connectInstanceId: "home-server",
+        user: { id: 1, username: "ada", role: "admin", permissions: {} },
+      },
+      [`${SERVER}/api/connect`]: {
+        lanHints: [
+          // Docker's own address, which nothing outside it reaches.
+          "http://172.17.0.2:3001",
+          "http://192.168.1.11:3001",
+          HOME,
+        ],
+      },
+      "http://192.168.1.11:3001/api/health/bootstrap": {
+        ...SETUP,
+        connectInstanceId: "another-server",
+      },
+      [`${HOME}/api/health/bootstrap`]: {
+        ...SETUP,
+        connectInstanceId: "home-server",
+      },
+    });
+    await playOn(SERVER);
+    await connect();
+
+    expect(given()["1"]).toBe(
+      `${HOME}/api/library/stream/12/1?token=t#type=audio/flac`,
+    );
+  });
+});
+
+describe("Cast Quality", () => {
+  const CONNECT = "https://home-server.aurral.dev";
+  const HOME = "http://192.168.1.10:3001";
+  const original = (base: string, id: string) =>
+    `${base}/api/library/stream/12/${id}?token=t#type=audio/flac`;
+  const mp3 = (base: string, id: string) =>
+    `${base}/api/library/stream/12/${id}?format=mp3&maxBitRate=320&token=t#type=audio/mpeg`;
+  const onConnect = { [`${CONNECT}/api/health/bootstrap`]: SIGNED_IN };
+
+  afterEach(async () => {
+    fetchMock.mockReset();
+    queryClient.clear();
+    await setCastLocalAddress("");
+    setPlaybackSettings({ castQuality: "automatic" });
+  });
+
+  it("sends MP3 320 by default when the songs would come through aurral.dev", async () => {
+    answers(onConnect);
+    await playOn(CONNECT);
+    await connect();
+
+    expect(given()).toEqual({ "1": mp3(CONNECT, "1"), "2": mp3(CONNECT, "2") });
+  });
+
+  it("sends the original by default from a home address that answers", async () => {
+    await setCastLocalAddress(HOME);
+    answers({ ...onConnect, [`${HOME}/api/health/bootstrap`]: SETUP });
+    await playOn(CONNECT);
+    await connect();
+
+    expect(given()["1"]).toBe(original(HOME, "1"));
+  });
+
+  it("sends the original through aurral.dev when the listener picked Original", async () => {
+    setPlaybackSettings({ castQuality: "original" });
+    answers(onConnect);
+    await playOn(CONNECT);
+    await connect();
+
+    expect(given()["1"]).toBe(original(CONNECT, "1"));
+  });
+
+  it("sends MP3 320 from home too when the listener picked it", async () => {
+    setPlaybackSettings({ castQuality: "mp3" });
+    await setCastLocalAddress(HOME);
+    answers({ ...onConnect, [`${HOME}/api/health/bootstrap`]: SETUP });
+    await playOn(CONNECT);
+    await connect();
+
+    expect(given()["1"]).toBe(mp3(HOME, "1"));
+  });
+
+  it("relays MP3 320 by default when the phone fetches through aurral.dev", async () => {
+    setCastRelay(KITCHEN.id, true);
+    answers(onConnect);
+    await playOn(CONNECT);
+    await connect();
+
+    expect(relayUrls).toHaveBeenCalledWith(
+      expect.arrayContaining([mp3(CONNECT, "1").split("#")[0]]),
+    );
+    expect(given()["1"]).toMatch(
+      /^http:\/\/192\.168\.1\.20:47863\/.*#type=audio\/mpeg/,
+    );
+  });
+
+  it("moves the songs still to come when the listener changes it", async () => {
+    answers(onConnect);
+    await playOn(CONNECT);
+    await connect();
+    expect(given()["2"]).toBe(mp3(CONNECT, "2"));
+
+    setCastQuality("original");
+    await settle();
+
+    expect(given()["2"]).toBe(original(CONNECT, "2"));
+  });
 });

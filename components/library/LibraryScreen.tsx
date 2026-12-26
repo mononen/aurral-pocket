@@ -17,7 +17,7 @@ import { LIBRARY_ROW_ROUTES, useTabBarLayout } from "@/hooks/use-tab-bar";
 import { preloadLibraryViews } from "@/hooks/library/use-library-view";
 import {
   readShuffleSongs,
-  songListContext,
+  LIBRARY_SHUFFLE,
   usePlayLibrarySongs,
 } from "@/hooks/library/use-play-library-songs";
 import { useRefreshOnFocus } from "@/hooks/use-refresh-on-focus";
@@ -64,7 +64,6 @@ const TAB_ROW_ICONS = {
 } as const satisfies Record<LibraryRowTab, IconKey>;
 
 const ICON_SIZE = 22;
-const LIBRARY_SHUFFLE = songListContext("Library");
 
 export function LibraryScreen() {
   const router = useRouter();
@@ -72,7 +71,7 @@ export function LibraryScreen() {
   const canAccessPlaylists = hasPermission("accessPlaylists");
   const { entries: tabBar } = useTabBarLayout();
   const categories = [
-    ...libraryRowTabs(tabBar, canAccessPlaylists).map((id): Category => ({
+    ...libraryRowTabs(tabBar, hasPermission).map((id): Category => ({
       icon: TAB_ROW_ICONS[id],
       label: TAB_LABELS[id],
       route: LIBRARY_ROW_ROUTES[id],

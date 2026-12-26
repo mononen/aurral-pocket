@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { TrackPlayer, useNowPlaying } from "react-native-nitro-player";
+import { TrackPlayer } from "react-native-nitro-player";
 // Internal to the engine; player.ts says why the facade reaches into it.
 import { callbackManager } from "react-native-nitro-player/src/hooks/callbackManager";
 import { IS_ANDROID } from "@/constants/platform";
@@ -14,7 +14,11 @@ import {
   type TrackProgress,
 } from "@/lib/player/player-state";
 import type { SavedQueue } from "@/lib/player/saved-queue";
-import type { PlayerAlbumContext, PlayerTrack } from "@/lib/player/track-item";
+import {
+  queueEntryId,
+  type PlayerAlbumContext,
+  type PlayerTrack,
+} from "@/lib/player/track-item";
 import type { ConnectDeviceKind } from "@/lib/types/player-connect";
 
 /**
@@ -44,6 +48,14 @@ export const listenerPauseListeners = createListeners();
 /** A track moved past, or paused on, because its conversion never came. */
 export type ConversionFailure = { track: PlayerTrack; paused: boolean };
 export const conversionFailedListeners = createListeners<[ConversionFailure]>();
+/** A preview moved past, or paused on, because Aurral has nothing to play. */
+export type PreviewMissing = { track: PlayerTrack; paused: boolean };
+export const previewMissingListeners = createListeners<[PreviewMissing]>();
+/** The preview the player is on has its source, by queue entry. */
+export const previewLoadingListeners = createListeners<[entryId: string]>();
+/** A track passed over, or paused on, because its file is gone. */
+export type MissingFile = { track: PlayerTrack; paused: boolean };
+export const missingFileListeners = createListeners<[MissingFile]>();
 
 /** A save of the queue, for keeping the server's copy in step. */
 export type QueueSaved = {
@@ -94,6 +106,22 @@ export function onPlaybackFailed(listener: () => void): () => void {
   return playbackFailedListeners.add(listener);
 }
 
+/** Hear about a preview the player found nothing to play for. Returns unsubscribe. */
+export function onPreviewMissing(
+  listener: Listener<PreviewMissing>,
+): () => void {
+  return previewMissingListeners.add(listener);
+}
+
+/**
+ * Hear each time the player is given a preview's stream or clip to play, for
+ * the watch on whether it's heard. Returns unsubscribe.
+ */
+export function onPreviewLoading(listener: Listener<string>): () => void {
+  wireEngineEvents();
+  return previewLoadingListeners.add(listener);
+}
+
 /**
  * Hear the listener pause the phone's player from the app's own controls,
  * which the engine reports the same as a stream that stops. Returns
@@ -111,6 +139,14 @@ export function onConversionFailed(
   listener: Listener<ConversionFailure>,
 ): () => void {
   return conversionFailedListeners.add(listener);
+}
+
+/**
+ * Hear about a track passed over, offline or with no other source, because
+ * its saved or fetched file went missing. Once per loss. Returns unsubscribe.
+ */
+export function onMissingFile(listener: Listener<MissingFile>): () => void {
+  return missingFileListeners.add(listener);
 }
 
 export const castFailedListeners = createListeners<[string]>();
@@ -348,58 +384,9 @@ export function shownPosition(): number {
   return remotePlayer ? remotePosition(remotePlayer.anchor) : currentPosition();
 }
 
-export type PlayerStatus = {
-  /** The id of the queued item that is loaded, or null when nothing is. */
-  currentId: string | null;
-  isPlaying: boolean;
-  isBuffering: boolean;
-  /**
-   * Paused mid-item, so resume continues it. A finished item is not paused —
-   * it sits stopped at its end, and resuming there produces silence. Reload
-   * instead when every flag is false.
-   */
-  isPaused: boolean;
-  /** How far through the item, from 0 to 1. Zero while the length is unknown. */
-  progress: number;
-};
-
-export function usePlayerStatus(): PlayerStatus {
-  const state = useNowPlaying();
-  const remote = useSyncExternalStore(
-    subscribeControlled,
-    remotePlayerShown,
-    remotePlayerShown,
-  );
-  const remoteTrack = useCurrentTrack();
-  const remoteState = usePlaybackState();
-  const remoteProgressNow = useProgress();
-  if (remote) {
-    return {
-      // The song's own id, which a clip is started by.
-      currentId: remoteTrack?.id ?? null,
-      isPlaying: remoteState === "playing",
-      isBuffering: remoteState === "buffering",
-      isPaused: remoteState === "paused",
-      progress:
-        remoteProgressNow.duration > 0
-          ? remoteProgressNow.position / remoteProgressNow.duration
-          : 0,
-    };
-  }
-  return {
-    currentId: state.currentTrack?.id ?? null,
-    isPlaying: state.currentState === "playing",
-    isBuffering: state.currentState === "buffering",
-    isPaused: state.currentState === "paused",
-    progress:
-      state.totalDuration > 0 ? state.currentPosition / state.totalDuration : 0,
-  };
-}
-
 /*
- * The hooks below each subscribe to one kind of change. usePlayerStatus
- * re-renders its consumer on every progress tick; these do not. The player
- * bar and transport controls read track, state, queue, and modes, so a tick
+ * The hooks below each subscribe to one kind of change. The player bar and
+ * transport controls read track, state, queue, and modes, so a progress tick
  * only reaches the components that display progress.
  */
 
@@ -465,17 +452,16 @@ export function onTrackHere(listener: () => void): () => void {
   return subscribeDisplayedTrackHere(listener);
 }
 
-/** True while the phone itself plays, or buffers on the way to it. */
-export function usePlaysHere(): boolean {
+/** What the phone's own player does, even while it controls another device. */
+export function usePlaybackStateHere(): PlaybackState {
   return useSyncExternalStore(
     subscribePlaybackStateHere,
-    getPlaysHere,
-    getPlaysHere,
+    getPlaybackStateHere,
+    getPlaybackStateHere,
   );
 }
 
-const getPlaysHere = () =>
-  player.playbackState === "playing" || player.playbackState === "buffering";
+const getPlaybackStateHere = () => player.playbackState;
 
 /** The controlled device's Autoplay, or null while the phone plays itself. */
 export function useControlledAutoplay(): boolean | null {
@@ -522,6 +508,27 @@ export function useQueue(): QueueSnapshot {
     getQueueSnapshot,
     getQueueSnapshot,
   );
+}
+
+function subscribeNextTrack(listener: () => void): () => void {
+  const unsubscribers = [
+    subscribeQueueChanged(listener),
+    subscribeModesChanged(listener),
+  ];
+  return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
+}
+
+function getNextTrack(): PlayerTrack | null {
+  const { items, currentId } = getQueueSnapshot();
+  const at = items.findIndex((item) => queueEntryId(item) === currentId);
+  if (at < 0) return null;
+  const wraps = getModesSnapshot().repeat === "all";
+  return items[at + 1] ?? (wraps ? items[0] : null);
+}
+
+/** The track ⏭ goes to, or null at the end of the queue. */
+export function useNextTrack(): PlayerTrack | null {
+  return useSyncExternalStore(subscribeNextTrack, getNextTrack, getNextTrack);
 }
 
 /** True while anything is queued. Drives the player bar's visibility. */

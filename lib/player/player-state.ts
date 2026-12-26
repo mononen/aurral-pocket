@@ -92,8 +92,8 @@ type PlayerState = {
    */
   lastTrackChange: { count: number; entryId: string | null };
   /**
-   * The conversion stream the engine holds, and for which queue entry. It holds
-   * one only while that entry plays, so it never loads one early beside a fetch.
+   * The conversion or preview stream the engine holds for the track it's on,
+   * and that queue entry. It never loads a conversion early, beside a fetch.
    */
   streamed: { entryId: string; url: string } | null;
   /** Where the current track last started, restarted or was moved to. */
@@ -102,9 +102,10 @@ type PlayerState = {
   streamRestarts: number;
   /**
    * Tracks moved past since one last got its source, by playlist and queue
-   * entry, so a queue that can't be converted at all stops after one pass.
+   * entry, so a queue that can't be converted or previewed at all stops after
+   * one pass.
    */
-  readonly skippedForConversion: Set<string>;
+  readonly skippedForSource: Set<string>;
   /**
    * Counts the plays the listener starts here. The engine reports playing only
    * after a play starts, and a check for another device's queue must not take
@@ -148,8 +149,15 @@ type PlayerState = {
   displayedTrack: PlayerTrack | null;
   /** The album behind the current queue, for the queue snapshot. */
   queueAlbumContext: PlayerAlbumContext | null;
-  /** The engine's state per its last state-change event. */
+  /**
+   * What playback is doing: the engine's state, or buffering while a preview
+   * waits for its source, which the engine takes for a stop.
+   */
   playbackState: PlaybackState;
+  /** The engine's state per its last state-change event. */
+  engineState: PlaybackState;
+  /** Whether the listener means the current track to play, once it can. */
+  wantsPlay: boolean;
   /**
    * True after the queue plays out. The engine has let go of the last track,
    * so resume would produce silence and a seek has nothing to move. The track
@@ -157,6 +165,11 @@ type PlayerState = {
    * again from there. Cleared the moment any track starts.
    */
   endedAtQueueEnd: boolean;
+  /**
+   * A sleep timer stopped the player, so nothing that carries on after the
+   * queue's end may start it. Until something plays.
+   */
+  stoppedToSleep: boolean;
   /**
    * Progress at whole-second resolution. The engine ticks several times a
    * second; replacing this snapshot only when a display would change keeps
@@ -192,7 +205,7 @@ export const player: PlayerState = {
   streamed: null,
   playingFrom: null,
   streamRestarts: 0,
-  skippedForConversion: new Set(),
+  skippedForSource: new Set(),
   listenerPlays: 0,
   standIn: null,
   repeatHeldOff: false,
@@ -205,7 +218,10 @@ export const player: PlayerState = {
   displayedTrack: null,
   queueAlbumContext: null,
   playbackState: "stopped",
+  engineState: "stopped",
+  wantsPlay: false,
   endedAtQueueEnd: false,
+  stoppedToSleep: false,
   progressSnapshot: { position: 0, duration: 0 },
   pendingRestoreSeek: null,
   lastSavedPosition: 0,
@@ -237,6 +253,20 @@ export function isPlaybackActive(): boolean {
  */
 export function currentPosition(): number {
   return player.lastProgress?.position ?? player.progressSnapshot.position;
+}
+
+/**
+ * The current track and up to `ahead` after it. Repeat all wraps around to the
+ * top.
+ */
+export function currentAndNext(ahead: number): PlayerTrack[] {
+  const index = entryIndex(entryIdOf(player.displayedTrack));
+  if (index < 0) return [];
+  const following = player.queueOrder.slice(index);
+  if (player.repeatMode === "all") {
+    following.push(...player.queueOrder.slice(0, index));
+  }
+  return following.slice(0, 1 + ahead);
 }
 
 /** Repeat all wraps around to the top. */

@@ -9,7 +9,7 @@ import {
   stackScreenOptions,
 } from "@/constants/navigation";
 import { IS_IOS } from "@/constants/platform";
-import { useColors } from "@/hooks/use-colors";
+import { useHeaderColors } from "@/hooks/use-colors";
 import { useSidePadding } from "@/hooks/use-side-insets";
 
 export const unstable_settings = {
@@ -23,7 +23,7 @@ const PROFILE_TITLES: Record<string, string> = {
 };
 
 export default function SettingsLayout() {
-  const colors = useColors();
+  const colors = useHeaderColors();
   const sidePadding = useSidePadding();
 
   const stack = (
@@ -69,12 +69,16 @@ export default function SettingsLayout() {
         options={{ title: "Appearance" }}
       />
       <Stack.Screen
-        name="settings/tab-bar"
-        options={{ title: "Tab Bar", ...opaqueHeaderOptions(colors) }}
+        name="settings/appearance/theme"
+        options={{ title: "Theme" }}
       />
       <Stack.Screen
-        name="settings/discover"
-        options={{ title: "Discover", ...opaqueHeaderOptions(colors) }}
+        name="settings/appearance/accent"
+        options={{ title: "Accent" }}
+      />
+      <Stack.Screen
+        name="settings/tab-bar"
+        options={{ title: "Tab Bar", ...opaqueHeaderOptions(colors) }}
       />
       <Stack.Screen
         name="settings/search"

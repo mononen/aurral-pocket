@@ -10,12 +10,12 @@ import {
   getEditorialShelf,
   getMadeForYou,
 } from "@/lib/api/search";
+import { untilNextListeningPeriod } from "@/lib/discover/explore";
 import { notifyDone, notifyError } from "@/lib/feedback";
 import { releaseRouteParams } from "@/lib/library-read";
 import { discoverKeys, flowKeys } from "@/lib/query-keys";
 import type {
   BrowseProvider,
-  EditorialCategory,
   EditorialPlaylist,
   EditorialPlaylistSummary,
   EditorialShelfScope,
@@ -60,7 +60,18 @@ export function useMadeForYou({ enabled = true }: { enabled?: boolean } = {}) {
     queryFn: getMadeForYou,
     select: madeForYouPlaylists,
     staleTime: MADE_FOR_YOU_STALE_MS,
+    refetchInterval: () => untilNextListeningPeriod(),
     enabled,
+  });
+}
+
+/** The personal playlists and the mixes apart, with whether Bridge works. */
+export function useMadeForYouResponse() {
+  return useQuery({
+    queryKey: discoverKeys.madeForYou(),
+    queryFn: getMadeForYou,
+    staleTime: MADE_FOR_YOU_STALE_MS,
+    refetchInterval: () => untilNextListeningPeriod(),
   });
 }
 
@@ -96,28 +107,11 @@ export function useOpenEditorialPlaylist() {
   );
 }
 
-export function useOpenEditorialCategory() {
-  const router = useRouter();
-
-  return useCallback(
-    (category: Pick<EditorialCategory, "id" | "group" | "name">) => {
-      router.push({
-        pathname: "/browse/[group]",
-        params: {
-          group: category.group,
-          category: category.id,
-          name: category.name,
-        },
-      });
-    },
-    [router],
-  );
-}
-
 const ADDED_MESSAGE: Record<BrowseProvider, string> = {
   deezer: "Syncs with Deezer daily",
   discovery: "Downloads missing songs",
   mix: "Syncs daily",
+  community: "Syncs daily",
 };
 
 export function useAddEditorialPlaylist(
@@ -163,7 +157,7 @@ export function useAddEditorialPlaylist(
  * Deezer tracks carry no MBIDs, so a tap looks them up first. As on the web, an
  * album that can't be found opens its artist instead.
  */
-export function useEditorialTrackLinks(onLeave: () => void, active = true) {
+export function useEditorialTrackLinks(active = true) {
   const router = useRouter();
   const openArtistPage = useOpenArtist();
   const navigation = useNavigation();
@@ -215,7 +209,6 @@ export function useEditorialTrackLinks(onLeave: () => void, active = true) {
           return;
         }
 
-        onLeave();
         if (albumName && albumMbid) {
           router.push({
             pathname: "/release/[mbid]",
@@ -243,7 +236,7 @@ export function useEditorialTrackLinks(onLeave: () => void, active = true) {
         setLookupRowId(null);
       }
     },
-    [navigation, onLeave, queryClient, router, openArtistPage],
+    [navigation, queryClient, router, openArtistPage],
   );
 
   const openArtist = useCallback(

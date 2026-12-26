@@ -1,12 +1,5 @@
 import { useState } from "react";
-import {
-  Alert,
-  Platform,
-  Pressable,
-  StyleSheet,
-  useWindowDimensions,
-  View,
-} from "react-native";
+import { Alert, Pressable, StyleSheet, View } from "react-native";
 import {
   AurralDeviceSection,
   ControllingSheet,
@@ -30,6 +23,7 @@ import { IS_IOS } from "@/constants/platform";
 import { Radius } from "@/constants/theme";
 import type { CastSearch } from "@/hooks/player/use-cast-devices";
 import { useColors } from "@/hooks/use-colors";
+import { useDeviceName } from "@/hooks/use-device-name";
 import { notifyError } from "@/lib/feedback";
 import { usePlaybackSettings } from "@/lib/player/playback-settings";
 import {
@@ -94,7 +88,7 @@ export function OutputSheet({ sheet, output, network }: OutputSheetProps) {
 
 function OutputSheetContent(props: OutputSheetProps) {
   const controlled = useControlledDevice();
-  const thisPhone = useThisPhone();
+  const thisPhone = `This ${useDeviceName()}`;
   // Only the phone's own audio goes to Cast, Bluetooth and AirPlay.
   if (controlled) {
     return <ControllingSheet device={controlled} thisPhone={thisPhone} />;
@@ -332,13 +326,6 @@ function openSwitcher() {
   }, failed);
 }
 
-function useThisPhone(): string {
-  const { width, height } = useWindowDimensions();
-  if (Platform.OS === "ios")
-    return Platform.isPad ? "This iPad" : "This iPhone";
-  return Math.min(width, height) >= 600 ? "This tablet" : "This phone";
-}
-
 const styles = StyleSheet.create({
   // Matches SheetAction's row: its 12 of padding around a 21 line.
   skeletonRow: {
@@ -356,6 +343,9 @@ const styles = StyleSheet.create({
   },
   deviceAction: {
     flex: 1,
+    // A sheet measures its rows before it has a width, and with flex alone
+    // the text keeps that first, full width and runs past the row's end.
+    flexShrink: 1,
   },
   otherOutputs: {
     borderRadius: Radius.compact,

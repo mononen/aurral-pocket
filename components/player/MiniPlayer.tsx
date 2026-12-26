@@ -12,9 +12,9 @@ import {
 } from "@/components/player/mini-player-cover";
 import { deviceIcon } from "@/components/player/AurralDevices";
 import { PlayerArtwork } from "@/components/player/PlayerArtwork";
+import { MarqueeText } from "@/components/ui/MarqueeText";
 import { Text } from "@/components/ui/Text";
 import { Fonts } from "@/constants/theme";
-import { useCoverColor } from "@/hooks/player/use-cover-color";
 import { useSwipeToSkip } from "@/hooks/player/use-swipe-to-skip";
 import {
   next,
@@ -53,8 +53,6 @@ export function MiniPlayer({ compact = false }: MiniPlayerProps) {
   const track = useCurrentTrack();
   const state = usePlaybackState();
   const controlled = useControlledDevice();
-  // Warms the cache, so the full player opens already tinted.
-  useCoverColor(track);
   const [slideWidth, setSlideWidth] = useState(0);
   const swipe = useSwipeToSkip(track, { travel: slideWidth });
   const skipPan = usePanGesture(swipe.panConfig);
@@ -106,13 +104,12 @@ export function MiniPlayer({ compact = false }: MiniPlayerProps) {
             </Animated.View>
             {!compact && (
               <View style={styles.meta}>
-                <Text
+                <MarqueeText
                   variant="body"
-                  numberOfLines={1}
                   style={[Fonts.medium, { color: colors.text }]}
                 >
                   {track.title}
-                </Text>
+                </MarqueeText>
                 {controlled ? (
                   <DeviceLine device={controlled} />
                 ) : (

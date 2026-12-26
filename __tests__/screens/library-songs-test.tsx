@@ -6,8 +6,15 @@ jest.mock("@/lib/api/library", () => ({
   ...jest.requireActual("@/lib/api/library"),
   getCanonicalLibraryPage: jest.fn(),
 }));
+let mockCurrentTrack: {
+  id: string;
+  librarySong?: { libraryAlbumId: string; libraryTrackId: string };
+} | null = null;
+let mockPlaybackState = "stopped";
 jest.mock("@/lib/player/player", () => ({
   playQueueFrom: jest.fn(() => Promise.resolve(true)),
+  useCurrentTrack: () => mockCurrentTrack,
+  usePlaybackState: () => mockPlaybackState,
 }));
 jest.mock("@/contexts/auth-context", () => ({
   useAuth: () => ({ serverUrl: "https://music.example", token: "token" }),
@@ -28,6 +35,7 @@ jest.mock("@/components/library/CoverArtImage", () => ({
 }));
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { StyleSheet } from "react-native";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import LibrarySongsScreen from "@/app/(app)/(tabs)/(library)/songs";
 import { LIBRARY_SONGS } from "@/hooks/library/use-play-songs";
@@ -35,6 +43,7 @@ import { setAuthToken, setBaseUrl } from "@/lib/api/client";
 import { getCanonicalLibraryPage } from "@/lib/api/library";
 import { playQueueFrom } from "@/lib/player/player";
 import type { Album, Artist, CanonicalPage, Track } from "@/lib/types/library";
+import { pickLimeAccent } from "@/test-support/accent";
 
 const mockGetCanonicalLibraryPage = getCanonicalLibraryPage as jest.Mock;
 const mockPlayQueueFrom = playQueueFrom as jest.Mock;
@@ -116,14 +125,20 @@ beforeEach(() => {
   mockGetCanonicalLibraryPage.mockReset();
   mockGetCanonicalLibraryPage.mockResolvedValue(PAGE);
   mockPlayQueueFrom.mockClear();
+  mockCurrentTrack = null;
+  mockPlaybackState = "stopped";
 });
 
+function titleColor(title: string) {
+  return StyleSheet.flatten(screen.getByText(title).props.style).color;
+}
+
 describe("Library › Songs", () => {
-  it("lists the playable songs, each with its album's artist and title", async () => {
+  it("lists the playable songs, each with its artist", async () => {
     await openSongs();
 
-    expect(screen.getAllByText("Radiohead · Kid A")).toHaveLength(2);
-    expect(screen.getByText("Local Band · Garage Tape")).toBeTruthy();
+    expect(screen.getAllByText("Radiohead")).toHaveLength(2);
+    expect(screen.getByText("Local Band")).toBeTruthy();
     expect(mockGetCanonicalLibraryPage).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "tracks", availableOnly: true }),
     );
@@ -152,4 +167,30 @@ describe("Library › Songs", () => {
     expect(startId).toBe("6");
     expect(context).toBe(LIBRARY_SONGS);
   });
+
+  it.each([
+    ["playing", { id: "6" }, "playing"],
+    ["paused", { id: "6" }, "paused"],
+    // A playlist plays it under its job's id, with the Library's ids beside.
+    [
+      "playing from a playlist",
+      {
+        id: "job-1",
+        librarySong: { libraryAlbumId: "13", libraryTrackId: "6" },
+      },
+      "playing",
+    ],
+  ])(
+    "marks the song the player is on while %s",
+    async (_when, current, state) => {
+      mockCurrentTrack = current;
+      mockPlaybackState = state;
+      const { brandStrong, text } = pickLimeAccent("light");
+
+      await openSongs();
+
+      expect(titleColor("Song One")).toBe(brandStrong);
+      expect(titleColor("Everything in Its Right Place")).toBe(text);
+    },
+  );
 });
