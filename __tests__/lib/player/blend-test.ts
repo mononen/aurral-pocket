@@ -87,8 +87,6 @@ function analysis(bpm: number, beatCount: number): MixAnalysis {
     key: null,
     phrases: [],
     curves: null,
-    mixIn: [{ timeSec: 0, beat: 0, score: 1 }],
-    mixOut: [{ timeSec: beats[200], beat: 200, score: 1 }],
   };
 }
 
@@ -405,14 +403,13 @@ describe("preparing a Blend", () => {
   it("plans from where the song has got to once the stems are here", async () => {
     const prepared = blend.prepareBlend();
     await until(() => fs.downloads.length > 0);
-    // Past the mix-out point the first plan chose, at 100 seconds.
-    state.player.progressSnapshot = { position: 120, duration: 200 };
+    // Past the mix-out point the first plan chose, at 160 seconds.
+    state.player.progressSnapshot = { position: 165, duration: 200 };
     await finishStemDownloads();
     await prepared;
 
     const sent = JSON.parse(engine.armBlend.mock.calls[0][0]);
-    expect(sent.recipe.kind).toBe("crossfade");
-    expect(sent.recipe.outgoingStartSec).toBeGreaterThan(120);
+    expect(sent.recipe.outgoingStartSec).toBeGreaterThan(165);
   });
 
   it("waits for the next track's file, then arms", async () => {

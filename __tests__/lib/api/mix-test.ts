@@ -25,8 +25,6 @@ const analysis = {
   key: { camelot: "8A", confidence: 0.5 },
   phrases: [0],
   curves: null,
-  mixIn: [],
-  mixOut: [],
 };
 const stems = {
   codec: "aac",

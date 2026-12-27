@@ -1,6 +1,6 @@
 // Pocket vendors this folder (scripts/sync-automix.mjs). Import only from lib/automix/.
 
-import type { MixAnalysis, MixCandidate } from "./analysis.ts";
+import type { MixAnalysis } from "./analysis.ts";
 import {
   equalPowerRamp,
   incomingSourceTime,
@@ -8,31 +8,78 @@ import {
   type TransitionRecipe,
 } from "./automation.ts";
 import { compatible } from "./camelot.ts";
+import { createVoice, integrate, type Voice } from "./voice.ts";
 
 export type { AutomationParam, Points, TransitionRecipe } from "./automation.ts";
 
 export type TrackMix = { analysis: MixAnalysis | null; durationSec: number; hasStems: boolean };
 
 const LEAD = 15;
-const BLEND_BEATS = 64;
-const SHORT_BEATS = 32;
-const CLASH_BEATS = 16;
+const BLEND_BEATS = [64, 32, 16, 8];
+const CLASH_BEATS = [16, 8];
 const MAX_TEMPO = 0.08;
 const MIN_GRID = 0.6;
 const MIN_KEY = 0.3;
-// Vocal curves are RMS relative to the mix's loudest hop: sung sections average about 0.2,
-// instrumentals stay under 0.05 (measured on the first 49 library analyses).
-const VOCAL = 0.1;
-const CROSSFADE = 8;
+const CROSSFADES = [8, 4];
 const LOW_SWAP = [0.45, 0.55] as const;
 const RATE_STEPS = 16;
+const MIX_OUT_MIN_SHARE = 0.6;
 const MIX_IN_MAX_SEC = 60;
+const MIX_IN_MAX_SHARE = 0.4;
 const MIX_IN_TAIL_BEATS = 16;
+
+/** The outgoing track is at full gain until OUT_FADE[0], the incoming one from IN_FADE[1]. Shares of the overlap. */
+const OUT_FADE = [0.5, 0.75] as const;
+const IN_FADE = [0, 0.25] as const;
+/** Softens the edge when the incoming track starts at full gain. */
+const ENTRY_SEC = 0.005;
+
+/**
+ * When each voice is heard, in shares of the overlap: the old one is whole until `outWhole` and gone at
+ * `outGone`, the new one comes at `inFrom` and is whole from `inWhole`.
+ */
+type Voices = { outWhole: number; outGone: number; inFrom: number; inWhole: number };
+
+const handover = (share: number): Voices => ({
+  outWhole: share,
+  outGone: share,
+  inFrom: share,
+  inWhole: share,
+});
+/** With stems, one singer hands over to the next while both tracks are at full gain. */
+const HANDOVERS = [0.25, 0.3, 0.35, 0.4, 0.45, 0.5].map(handover);
+const HANDOVER_HALF_SEC = 0.25;
+/** Without stems, a voice is as loud as its track. */
+const PLAIN: Voices = {
+  outWhole: OUT_FADE[0],
+  outGone: OUT_FADE[1],
+  inFrom: IN_FADE[0],
+  inWhole: IN_FADE[1],
+};
+/** The incoming track starts at full gain on its own first bar, over an outro. */
+const ENTRY = { stems: handover(0), plain: { ...PLAIN, inWhole: 0 } };
+
+/**
+ * What a listener minds, in points. A blend that costs more than MAX_COST sounds worse than a plain
+ * change of track.
+ */
+const COST = {
+  cutLine: 6,
+  joinLine: 6,
+  bothSingSec: 3,
+  fadedSec: 2,
+  lostSingingSec: 0.3,
+  lostSec: 0.02,
+  noDrums: 2,
+  shorter: 0.75,
+  offPhrase: 0.75,
+};
+const MAX_COST = 7;
 
 /** Beat indices are validated by parseMixAnalysis; NaN only guards a hand-built analysis. */
 const beatAt = (analysis: MixAnalysis, index: number) => analysis.beats[index] ?? Number.NaN;
 
-const gapless = (outgoing: TrackMix): TransitionRecipe => ({
+const gapless = (outgoing: { durationSec: number }): TransitionRecipe => ({
   kind: "gapless",
   outgoingStartSec: outgoing.durationSec,
   outgoingEndSec: outgoing.durationSec,
@@ -45,16 +92,22 @@ const gapless = (outgoing: TrackMix): TransitionRecipe => ({
   automation: {},
 });
 
-function crossfade(outgoing: TrackMix, nowSec: number): TransitionRecipe {
-  const durationSec = CROSSFADE;
-  const outgoingStartSec = outgoing.durationSec - durationSec;
-  if (outgoingStartSec < nowSec + LEAD) return gapless(outgoing);
+/** The tracks can't be beat-matched, so they only touch where neither singer is cut or covered. */
+function crossfade(outgoing: Deck, incoming: Deck, nowSec: number): TransitionRecipe {
+  const end = outgoing.durationSec;
+  const durationSec = CROSSFADES.find(
+    (length) =>
+      !outgoing.voice.sings(end - length / 2, end) &&
+      !incoming.voice.sings(0, length / 2) &&
+      !(outgoing.voice.sings(end - length, end) && incoming.voice.sings(0, length)),
+  );
+  if (durationSec === undefined || end - durationSec < nowSec + LEAD) return gapless(outgoing);
   const out = equalPowerRamp(0, durationSec, 1, 0);
   const inn = equalPowerRamp(0, durationSec, 0, 1);
   return {
     kind: "crossfade",
-    outgoingStartSec,
-    outgoingEndSec: outgoing.durationSec,
+    outgoingStartSec: end - durationSec,
+    outgoingEndSec: end,
     incomingStartSec: 0,
     incomingEndSec: durationSec,
     durationSec,
@@ -70,25 +123,6 @@ function crossfade(outgoing: TrackMix, nowSec: number): TransitionRecipe {
   };
 }
 
-function curveMean(
-  analysis: MixAnalysis,
-  curve: "vocals" | "drums",
-  fromSec: number,
-  toSec: number,
-): number {
-  const curves = analysis.curves;
-  if (!curves || curves[curve].length === 0) return 0;
-  const values = curves[curve];
-  const last = values.length - 1;
-  const clamp = (t: number) => Math.min(last, Math.max(0, Math.floor(t / curves.hopSec)));
-  const first = clamp(fromSec);
-  const end = clamp(toSec);
-  if (end < first) return 0;
-  let sum = 0;
-  for (let k = first; k <= end; k++) sum += values[k] ?? 0;
-  return sum / (end - first + 1);
-}
-
 function keysClash(a: MixAnalysis, b: MixAnalysis): boolean {
   return (
     a.key !== null &&
@@ -99,46 +133,106 @@ function keysClash(a: MixAnalysis, b: MixAnalysis): boolean {
   );
 }
 
-function rankCandidates(
-  candidates: MixCandidate[],
-  maxTimeSec = Infinity,
-): Array<{ beat: number; timeSec: number; score: number }> {
-  return candidates
-    .flatMap(({ beat, timeSec, score }) =>
-      beat !== null && timeSec <= maxTimeSec ? [{ beat, timeSec, score }] : [],
-    )
-    .sort((x, y) => y.score - x.score || x.timeSec - y.timeSec);
+type Deck = {
+  analysis: MixAnalysis;
+  durationSec: number;
+  voice: Voice;
+  drumsUntil: (time: number) => number;
+};
+
+type Plan = { o: number; i: number; n: number; voices: Voices };
+
+/** Where an overlap of `n` beats lies in both tracks. The incoming track plays at `rate`. */
+type Span = { from: number; length: number; inFrom: number; rate: number };
+
+function spanOf(a: Deck, b: Deck, o: number, i: number, n: number): Span {
+  const from = beatAt(a.analysis, o);
+  const length = beatAt(a.analysis, o + n) - from;
+  const inFrom = beatAt(b.analysis, i);
+  return { from, length, inFrom, rate: (beatAt(b.analysis, i + n) - inFrom) / length };
 }
 
-function pickMixOut(
-  a: MixAnalysis,
+/** What the place costs, whoever sings there. Infinity when the tempos are too far apart. */
+function placeCost(a: Deck, b: Deck, { from, length, inFrom, rate }: Span): number {
+  if (!(Math.abs(rate - 1) <= MAX_TEMPO)) return Infinity;
+  const inLength = rate * length;
+  const drums = Math.min(
+    (a.drumsUntil(from + length) - a.drumsUntil(from)) / length,
+    (b.drumsUntil(inFrom + inLength) - b.drumsUntil(inFrom)) / inLength,
+  );
+  const lostSec = a.durationSec - from - length + inFrom;
+  return COST.noDrums * (1 - drums) + COST.lostSec * lostSec;
+}
+
+/** What goes wrong for the two singers. */
+function voiceCost(a: Deck, b: Deck, { from, length, inFrom, rate }: Span, voices: Voices): number {
+  const outAt = (share: number) => from + share * length;
+  const inAt = (share: number) => inFrom + rate * share * length;
+  const lastOut = outAt(voices.outWhole);
+  const firstIn = inAt(voices.inWhole);
+  let cost =
+    COST.lostSingingSec * (a.voice.seconds(lastOut, a.durationSec) + b.voice.seconds(0, firstIn)) +
+    COST.fadedSec *
+      (a.voice.seconds(lastOut, outAt(voices.outGone)) +
+        b.voice.seconds(inAt(voices.inFrom), firstIn)) +
+    COST.bothSingSec *
+      a.voice.secondsTogether(
+        outAt(voices.inFrom),
+        outAt(voices.outGone),
+        b.voice,
+        inAt(voices.inFrom),
+        rate,
+      );
+  if (a.voice.singsThrough(lastOut)) cost += COST.cutLine;
+  if (b.voice.singsThrough(firstIn)) cost += COST.joinLine;
+  return cost;
+}
+
+function mixInBeats(b: Deck): number[] {
+  const { beats, phrases, downbeats } = b.analysis;
+  const latest = Math.min(MIX_IN_MAX_SEC, MIX_IN_MAX_SHARE * b.durationSec);
+  return [...new Set([downbeats[0] ?? 0, ...phrases])].filter(
+    (beat) => (beats[beat] ?? -1) >= 0 && (beats[beat] ?? Infinity) <= latest,
+  );
+}
+
+function bestPlan(
+  a: Deck,
+  b: Deck,
   nowSec: number,
-  lengthFor: (beat: number) => number,
-): { beat: number; n: number } | null {
-  const usable = (beat: number): { beat: number; n: number } | null => {
-    const n = lengthFor(beat);
-    return beatAt(a, beat) >= nowSec + LEAD && beat + n < a.beats.length ? { beat, n } : null;
-  };
-  if (a.mixOut.length > 0) {
-    for (const candidate of rankCandidates(a.mixOut)) {
-      const found = usable(candidate.beat);
-      if (found) return found;
+  lengths: number[],
+  usesStems: boolean,
+  clash: boolean,
+): Plan | null {
+  const earliest = Math.max(nowSec + LEAD, MIX_OUT_MIN_SHARE * a.durationSec);
+  const outs = a.analysis.downbeats.filter((beat) => beatAt(a.analysis, beat) >= earliest);
+  const first = b.analysis.downbeats[0] ?? 0;
+  const ins = mixInBeats(b);
+  const voices = usesStems ? HANDOVERS : [PLAIN];
+  // Two whole tracks at full gain only go together when their keys do.
+  const entry = usesStems || !clash ? [usesStems ? ENTRY.stems : ENTRY.plain] : [];
+  const phrases = new Set(a.analysis.phrases);
+  let best: Plan | null = null;
+  let bestCost = MAX_COST;
+  const consider = (o: number, i: number, n: number) => {
+    const span = spanOf(a, b, o, i, n);
+    const base =
+      placeCost(a, b, span) +
+      COST.shorter * BLEND_BEATS.indexOf(n) +
+      (phrases.has(o) ? 0 : COST.offPhrase);
+    if (base >= bestCost) return;
+    for (const heard of i === first ? [...voices, ...entry] : voices) {
+      const cost = base + voiceCost(a, b, span, heard);
+      if (cost < bestCost) [best, bestCost] = [{ o, i, n, voices: heard }, cost];
     }
-    return null;
+  };
+  for (const n of lengths) {
+    const ends = ins.filter((i) => i + n + MIX_IN_TAIL_BEATS < b.analysis.beats.length);
+    for (const o of outs) {
+      if (beatAt(a.analysis, o + n) <= a.durationSec) for (const i of ends) consider(o, i, n);
+    }
   }
-  for (let k = a.phrases.length - 1; k >= 0; k--) {
-    const found = usable(a.phrases[k] ?? -1);
-    if (found) return found;
-  }
-  return null;
-}
-
-function pickMixIn(b: MixAnalysis, n: number): number | null {
-  for (const { beat } of rankCandidates(b.mixIn, MIX_IN_MAX_SEC)) {
-    if (beat + n + MIX_IN_TAIL_BEATS < b.beats.length) return beat;
-  }
-  const fallback = b.downbeats[0] ?? 0;
-  return fallback + n < b.beats.length ? fallback : null;
+  return best;
 }
 
 function beatmatchable(a: MixAnalysis, b: MixAnalysis): boolean {
@@ -147,59 +241,53 @@ function beatmatchable(a: MixAnalysis, b: MixAnalysis): boolean {
   );
 }
 
-function blendLength(a: MixAnalysis, beat: number, shorten: boolean): number {
-  if (shorten) return CLASH_BEATS;
-  return beat + BLEND_BEATS < a.beats.length ? BLEND_BEATS : SHORT_BEATS;
-}
-
+/** One singer stops before the other starts. In clashing keys everything but the drums does the same. */
 function addStemAutomation(
   recipe: TransitionRecipe,
-  a: MixAnalysis,
-  b: MixAnalysis,
+  a: Deck,
+  b: Deck,
+  handoverShare: number,
   clash: boolean,
 ): void {
   const D = recipe.durationSec;
   const { automation } = recipe;
-  const outVocals = curveMean(
-    a,
-    "vocals",
-    recipe.outgoingStartSec + 0.25 * D,
-    recipe.outgoingEndSec,
-  );
-  if (outVocals > VOCAL) {
-    automation["outgoing.vocals"] = [
-      [0, 1],
-      [0.25 * D, 1],
-      [0.5 * D, 0],
-      [D, 0],
-    ];
-  }
-  const inVocals = curveMean(b, "vocals", recipe.incomingStartSec, recipe.incomingEndSec);
-  const vocalsIn = (): Points => [
-    [0, 0],
-    [0.75 * D, 0],
-    [D, 1],
+  const at = handoverShare * D;
+  const half = at > 0 ? HANDOVER_HALF_SEC : ENTRY_SEC;
+  const swap = (from: number, to: number): Points => [
+    [0, from],
+    ...equalPowerRamp(Math.max(0, at - half), at + half, from, to),
+    [D, to],
   ];
+  if (a.voice.sings(recipe.outgoingStartSec + at, recipe.outgoingEndSec)) {
+    automation["outgoing.vocals"] = swap(1, 0);
+  }
+  if (b.voice.sings(recipe.incomingStartSec, incomingSourceTime(recipe, at))) {
+    automation["incoming.vocals"] = swap(0, 1);
+  }
   if (clash) {
-    automation["incoming.rest"] = vocalsIn();
-    automation["incoming.vocals"] = vocalsIn();
-  } else if (inVocals > VOCAL) {
-    automation["incoming.vocals"] = vocalsIn();
+    // The bass line is in both, and the two equal-power ramps multiply to a sum of 1.
+    automation["outgoing.rest"] = swap(1, 0);
+    automation["outgoing.low"] = swap(1, 0);
+    if (at > 0) automation["incoming.rest"] = swap(0, 1);
+    automation["incoming.low"] = at > 0 ? swap(0, 1) : recipe.automation["incoming.gain"];
   }
 }
 
-/** Null when the local tempo ratio is outside the stretch range. */
 function buildBlend(
-  a: MixAnalysis,
-  b: MixAnalysis,
-  plan: { o: number; i: number; n: number; usesStems: boolean; clash: boolean },
-): TransitionRecipe | null {
+  outgoing: Deck,
+  incoming: Deck,
+  plan: Plan,
+  usesStems: boolean,
+  clash: boolean,
+): TransitionRecipe {
   const { o, i, n } = plan;
+  const { inWhole } = plan.voices;
+  const a = outgoing.analysis;
+  const b = incoming.analysis;
   const outgoingStartSec = beatAt(a, o);
   const outgoingEndSec = beatAt(a, o + n);
   const D = outgoingEndSec - outgoingStartSec;
-  const r = (beatAt(b, i + n) - beatAt(b, i)) / n / (D / n);
-  if (!(r >= 1 - MAX_TEMPO && r <= 1 + MAX_TEMPO)) return null;
+  const r = (beatAt(b, i + n) - beatAt(b, i)) / D;
 
   const rateSteps: Array<[number, number]> = [[0, r]];
   for (let k = 0; k < RATE_STEPS; k++) {
@@ -218,16 +306,23 @@ function buildBlend(
     durationSec: D,
     switchAtSec: 0.5 * D,
     rateSteps,
-    usesStems: plan.usesStems,
+    usesStems,
     automation: {
-      "incoming.gain": [...equalPowerRamp(0, 0.25 * D, 0, 1), [D, 1]],
-      "outgoing.gain": [[0, 1], [0.5 * D, 1], ...equalPowerRamp(0.5 * D, 0.75 * D, 1, 0), [D, 0]],
+      "incoming.gain":
+        inWhole === 0
+          ? [
+              [0, 0],
+              [ENTRY_SEC, 1],
+              [D, 1],
+            ]
+          : [...equalPowerRamp(IN_FADE[0] * D, IN_FADE[1] * D, 0, 1), [D, 1]],
+      "outgoing.gain": [[0, 1], ...equalPowerRamp(OUT_FADE[0] * D, OUT_FADE[1] * D, 1, 0), [D, 0]],
       "outgoing.low": [[0, 1], ...equalPowerRamp(swapFrom * D, swapTo * D, 1, 0), [D, 0]],
       "incoming.low": [[0, 0], ...equalPowerRamp(swapFrom * D, swapTo * D, 0, 1), [D, 1]],
     },
   };
   recipe.incomingEndSec = incomingSourceTime(recipe, D);
-  if (plan.usesStems) addStemAutomation(recipe, a, b, plan.clash);
+  if (usesStems) addStemAutomation(recipe, outgoing, incoming, inWhole, clash);
   return recipe;
 }
 
@@ -240,21 +335,20 @@ export function planTransition({
   incoming: TrackMix;
   nowSec: number;
 }): TransitionRecipe {
-  const a = outgoing.analysis;
-  const b = incoming.analysis;
-  if (!a || !b) return gapless(outgoing);
-
-  if (!beatmatchable(a, b)) return crossfade(outgoing, nowSec);
+  if (!outgoing.analysis || !incoming.analysis) return gapless(outgoing);
+  const deck = ({ durationSec }: TrackMix, analysis: MixAnalysis): Deck => ({
+    analysis,
+    durationSec,
+    voice: createVoice(analysis.curves),
+    drumsUntil: integrate(analysis.curves?.drums ?? [], analysis.curves?.hopSec ?? 1),
+  });
+  const a = deck(outgoing, outgoing.analysis);
+  const b = deck(incoming, incoming.analysis);
+  if (!beatmatchable(a.analysis, b.analysis)) return crossfade(a, b, nowSec);
 
   const usesStems = outgoing.hasStems && incoming.hasStems;
-  const clash = keysClash(a, b);
-  const shorten = clash && !usesStems;
-  const mixOut = pickMixOut(a, nowSec, (beat) => blendLength(a, beat, shorten));
-  const i = mixOut ? pickMixIn(b, mixOut.n) : null;
-  if (!mixOut || i === null) return crossfade(outgoing, nowSec);
-
-  return (
-    buildBlend(a, b, { o: mixOut.beat, i, n: mixOut.n, usesStems, clash }) ??
-    crossfade(outgoing, nowSec)
-  );
+  const clash = keysClash(a.analysis, b.analysis);
+  const lengths = clash && !usesStems ? CLASH_BEATS : BLEND_BEATS;
+  const plan = bestPlan(a, b, nowSec, lengths, usesStems, clash);
+  return plan ? buildBlend(a, b, plan, usesStems, clash) : crossfade(a, b, nowSec);
 }
